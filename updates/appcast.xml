@@ -3,6 +3,18 @@
     <channel>
         <title>MNtfs</title>
         <item>
+            <title>0.1.6</title>
+            <pubDate>Sun, 13 Dec 2026 23:01:40 +0700</pubDate>
+            <link>https://maclifevn.github.io/mntfs/</link>
+            <sparkle:phasedRolloutInterval>86400</sparkle:phasedRolloutInterval>
+            <sparkle:version>8</sparkle:version>
+            <sparkle:shortVersionString>0.1.6</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <sparkle:releaseNotesLink sparkle:edSignature="YClC36d+Y44EhSKsV3qUWvKwJOAfOfKcm0bKXCdkudJzXTPw3iVKL970NU9Ae+kNUa5bf78yqTH2f5wB9Vp+Bw==" sparkle:length="1232">https://maclifevn.github.io/mntfs/updates/MNtfs-0.1.6.md</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/maclifevn/mntfs/releases/download/v0.1.6/MNtfs-0.1.6.zip" length="4483493" type="application/octet-stream" sparkle:edSignature="s/6fc1H5n7vhYC3LWqhrjMBNL8RWrTYdIADeqVYem9E3elMxUTxTuU8yJlzXIU7NpQAvkJ9RMPKpBEeO3WWWDA=="/>
+        </item>
+        <item>
             <title>0.1.5</title>
             <pubDate>Wed, 25 Nov 2026 13:30:05 +0700</pubDate>
             <link>https://maclifevn.github.io/mntfs/</link>
@@ -53,6 +65,6 @@
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: CZ8iIuOfqtKZHtddZwMo7VcFu0a0lmBAdN6qft9X2erozJqyR5bWxa7qxCsJkgklkxHFlfDxkP1UeYhvHN3cBg==
-length: 4474
+edSignature: A8axo5NcTV8F3+vhBOpCORV4qumVzg9vIWyvTckFxAdaxmvSXGorRZsPmgt+EegioUyIDM0MN2BKT5Ia/Aa4DA==
+length: 5545
 -->
