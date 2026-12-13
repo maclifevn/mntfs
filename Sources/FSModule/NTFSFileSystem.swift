@@ -72,10 +72,10 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         }
         lastResource = block
         let taskOptions = options.taskOptions
-        let readOnly = taskOptions.contains("--rdonly")
+        let readOnly = NTFSVolume.requestsReadOnly(taskOptions)
             || !block.isWritable
-        // Windows Fast Startup / hibernation state is discarded later, in
-        // NTFSVolume.mount(options:), where FSKit's resource flush works.
+        // Defer dirty and Windows state handling until mount, when we have
+        // the final read-only options and FSKit's resource flush works.
         log.notice("load \(block.bsdName, privacy: .public) options=\(taskOptions, privacy: .public) writableResource=\(block.isWritable)")
 
         let dev = BlockDevice(resource: block)
@@ -122,6 +122,7 @@ extension NTFSFileSystem: FSManageableResourceMaintenanceOperations {
 
     func startCheck(task: FSTask, options: FSTaskOptions) throws -> Progress {
         guard let block = lastResource else {
+            log.error("NTFS check could not start because FSKit supplied no block resource")
             throw posixError(EINVAL)
         }
         let progress = Progress(totalUnitCount: 100)
@@ -133,6 +134,7 @@ extension NTFSFileSystem: FSManageableResourceMaintenanceOperations {
             var state: UInt32 = 0
             let rc = fntfs_check_state(dev.opaque, devPread, dev.sizeBytes,
                                        dev.sectorSize, &state)
+            log.notice("NTFS check returned \(rc, privacy: .public), safety flags \(state, privacy: .public), read errors \(dev.ioStatistics.readErrors, privacy: .public)")
             withExtendedLifetime(dev) {}
             progress.completedUnitCount = 100
             guard rc == 0 else {
@@ -141,13 +143,12 @@ extension NTFSFileSystem: FSManageableResourceMaintenanceOperations {
                 return
             }
             if state == 0 {
-                task.logMessage("MNtfs: volume state is clean (note: this checks the dirty flag, hibernation state and journal — it is not a full chkdsk)")
+                task.logMessage("MNtfs: the dirty flag, hibernation state and NTFS journal look clean. This limited check does not verify all files or metadata.")
                 task.didComplete(error: nil)
                 return
             }
-            let onlyWindowsState = state & ~UInt32(FNTFS_VSTATE_DISCARDABLE) == 0
             if state & UInt32(FNTFS_VSTATE_DIRTY) != 0 {
-                task.logMessage("MNtfs: the volume dirty flag is set — Windows did not shut it down cleanly")
+                task.logMessage("MNtfs: the NTFS dirty flag is set. Check this volume in Windows.")
             }
             if state & UInt32(FNTFS_VSTATE_HIBERNATED) != 0 {
                 task.logMessage("MNtfs: a Windows hibernation / Fast Startup image is present")
@@ -158,16 +159,18 @@ extension NTFSFileSystem: FSManageableResourceMaintenanceOperations {
             if state & UInt32(FNTFS_VSTATE_UNKNOWN) != 0 {
                 task.logMessage("MNtfs: one or more safety checks could not complete")
             }
-            // Disk Arbitration runs this check before every mount and forces a
-            // read-only mount when it fails. Windows Fast Startup / hibernation
-            // state is discarded by the mount itself (as in 0.1.1), so it must
-            // not fail the check; a dirty or unverifiable volume still does.
-            if onlyWindowsState {
-                task.logMessage("Windows left this volume in Fast Startup or hibernation state. A read-write mount by MNtfs resets the journal and deletes hiberfil.sys (the hibernated session is lost); a read-only mount changes nothing. Run chkdsk /f on Windows if it reports problems.")
+            // Disk Arbitration may fall back to read-only for automatic mounts.
+            // A manual mount can instead report 49244 before loadResource.
+            if NTFSVolume.canEnableWriting(state: state) {
+                if state == UInt32(FNTFS_VSTATE_DIRTY) {
+                    task.logMessage("MNtfs allows writing with the dirty flag still set. Writing may cause data loss. This check did not repair the volume.")
+                } else {
+                    task.logMessage("A read-write mount can reset the NTFS journal and delete hiberfil.sys, losing the saved Windows session. Resume Windows and shut it down fully before mounting to preserve your work.")
+                }
                 task.didComplete(error: nil)
                 return
             }
-            task.logMessage("MNtfs keeps this volume read-only. Resume Windows and shut down fully; run chkdsk /f on Windows if repair is needed.")
+            task.logMessage("MNtfs cannot allow writes. Back up important files before repairing this drive in Windows.")
             task.didComplete(error: posixError(EBUSY))
         }
         return progress

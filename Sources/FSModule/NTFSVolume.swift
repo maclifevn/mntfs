@@ -393,36 +393,32 @@ extension NTFSVolume: FSVolume.Operations {
     func mount(options: FSTaskOptions,
                replyHandler reply: @escaping (Error?) -> Void) {
         operationLock.lock(); defer { operationLock.unlock() }
-        // Like MNtfs 0.1.1: a drive Windows left in Fast Startup / hibernation
-        // state is made writable automatically. Done here, not in loadResource:
-        // FSKit's resource flush only works once the kernel mount exists, and
-        // requestedMountOptions is read after mount replies.
-        if !mountRequestedReadOnly {
-            enableWriting(discarding: UInt32(FNTFS_VSTATE_DISCARDABLE))
-        }
+        // Mount arguments can arrive after loadResource. A read-only request
+        // at any stage vetoes the automatic reopen.
+        enableWriting(discarding: UInt32(FNTFS_VSTATE_DISCARDABLE), mountOptions: options.taskOptions)
         reply(vol == nil ? posixError(shutdownError == 0 ? EIO : -shutdownError) : nil)
     }
 
     /// Mount argument tokens in any argv shape ("-o a,b", "--a", "a").
     static func requestsReadOnly(_ options: [String]) -> Bool {
-        options.flatMap { $0.split(separator: ",") }
-            .map { $0.drop(while: { $0 == "-" }).trimmingCharacters(in: .whitespaces) }
+        options.flatMap { $0.split { $0 == "," || $0.isWhitespace } }
+            .map { $0.drop(while: { $0 == "-" }) }
             .contains { $0 == "rdonly" || $0 == "ro" }
     }
 
-    /// loadResource opened the volume read-only because Windows left a Fast
-    /// Startup / unclosed journal or a hibernation image. Reopen it writable:
-    /// fntfs_mount_discarding resets $LogFile (no replay) and deletes
-    /// hiberfil.sys, re-inspects, and mounts read-write if clean. A dirty or
-    /// unverifiable volume, a requested read-only mount, or a failed pass stays
-    /// read-only. The read-only handle wrote nothing.
-    func enableWriting(discarding discard: UInt32) {
+    /// Shared with startCheck. A dirty flag must stand alone. Never combine
+    /// this permission with discarding Windows state or a read-only request.
+    static func canEnableWriting(state: UInt32, discarding: UInt32 = UInt32(FNTFS_VSTATE_DISCARDABLE)) -> Bool {
+        let discardable = UInt32(FNTFS_VSTATE_DISCARDABLE) & discarding
+        return state == UInt32(FNTFS_VSTATE_DIRTY) || (state != 0 && state & ~discardable == 0)
+    }
+
+    func enableWriting(discarding discard: UInt32, mountOptions: [String] = []) {
         operationLock.lock(); defer { operationLock.unlock() }
-        guard let current = vol else { return }
+        guard let current = vol, readOnly, !mountRequestedReadOnly, !Self.requestsReadOnly(mountOptions) else { return }
         let state = fntfs_mount_state(current)
-        let discardable = UInt32(FNTFS_VSTATE_DISCARDABLE) & discard
-        guard readOnly, fntfs_io_error(current) == 0, state & discardable != 0,
-              state & ~discardable == 0 else {   // also excludes RO_REQUESTED
+        guard fntfs_io_error(current) == 0, device.ioStatistics.lastError == nil,
+              Self.canEnableWriting(state: state, discarding: discard) else {
             if state != 0 { volumeLog.notice("kept read-only: state=\(state)") }
             return
         }
@@ -439,26 +435,30 @@ extension NTFSVolume: FSVolume.Operations {
         var serial: UInt64 = 0
         var err: Int32 = 0
         var discarded: UInt32 = 0
-        let reopened = closeErr == 0 ? fntfs_mount_discarding(
-            device.opaque, devPread, devPwrite, devFlush, device.sizeBytes,
-            device.sectorSize, discardable, &discarded, &name, &serial, &err) : nil
+        let reopened: OpaquePointer?
+        if closeErr != 0 {
+            reopened = nil
+        } else if state == UInt32(FNTFS_VSTATE_DIRTY) {
+            reopened = fntfs_mount_dirty(device.opaque, devPread, devPwrite, devFlush,
+                                         device.sizeBytes, device.sectorSize, &err)
+        } else {
+            reopened = fntfs_mount_discarding(
+                device.opaque, devPread, devPwrite, devFlush, device.sizeBytes,
+                device.sectorSize, discard, &discarded, &name, &serial, &err)
+        }
         discardedWindowState = discarded
         if let reopened {
             vol = reopened
             readOnly = fntfs_is_readonly(reopened)
             let io = device.ioStatistics
-            volumeLog.notice("discarded Windows state: discarded=\(discarded) readOnly=\(self.readOnly) state=\(fntfs_mount_state(reopened)) flushErrors=\(io.flushErrors) lastError=\(io.lastError ?? 0)")
+            volumeLog.notice("reopened NTFS: discarded=\(discarded) readOnly=\(self.readOnly) state=\(fntfs_mount_state(reopened)) flushErrors=\(io.flushErrors) lastError=\(io.lastError ?? 0)")
             return
         }
-        volumeLog.error("discarding Windows state failed: close=\(closeErr) errno=\(err) discarded=\(discarded)")
-        // Reopen as a normal writable request: it falls back to read-only with
-        // the real state bits (a forced read-only open would claim macOS
-        // asked for it). Read-only open is the last resort.
-        vol = fntfs_mount(device.opaque, devPread, devPwrite, devFlush, device.sizeBytes,
-                          device.sectorSize, false, &name, &serial, &err)
-            ?? fntfs_mount(device.opaque, devPread, nil, nil, device.sizeBytes,
-                           device.sectorSize, true, &name, &serial, &err)
-        readOnly = vol.map { fntfs_is_readonly($0) } ?? true
+        volumeLog.error("NTFS reopen failed: close=\(closeErr) errno=\(err) discarded=\(discarded)")
+        // A failed upgrade must never trigger another writable open.
+        vol = fntfs_mount(device.opaque, devPread, nil, nil, device.sizeBytes,
+                          device.sectorSize, true, &name, &serial, &err)
+        readOnly = true
         if vol == nil { shutdownError = -(err == 0 ? EIO : err) }
     }
 

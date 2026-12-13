@@ -111,17 +111,19 @@ struct VolumeGlyph: View {
 /// Capacity ring — the hero. Maclife-gradient arc over a faint track, with the
 /// macOS drive icon at its centre.
 struct CapacityRing: View {
-    var fraction: Double
+    var fraction: Double?
     var size: CGFloat
     var volume: VolumeItem
     var body: some View {
         let lw = size * 0.085
         ZStack {
             Circle().stroke(Color.white.opacity(0.08), lineWidth: lw)
-            Circle()
-                .trim(from: 0, to: max(0.004, min(1, fraction)))
-                .stroke(UI.ringGrad, style: StrokeStyle(lineWidth: lw, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+            if let fraction {
+                Circle()
+                    .trim(from: 0, to: max(0.004, min(1, fraction)))
+                    .stroke(UI.ringGrad, style: StrokeStyle(lineWidth: lw, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
             VolumeGlyph(volume: volume, size: size * 0.46)
         }
         .frame(width: size, height: size)
@@ -138,7 +140,7 @@ struct VolumeItem: Identifiable, Hashable, Sendable {
     var fileSystem: String
     var content: String
     var mountPoint: String?
-    var writable: Bool
+    var kernelReadOnly: Bool?
     var ejectable: Bool
     var isNTFS: Bool
     var nobrowse: Bool
@@ -154,14 +156,47 @@ struct VolumeItem: Identifiable, Hashable, Sendable {
     var mountedFileSystem: String = ""
     var driverStatus: NTFSMountStatus? = nil
     var attachmentIdentity: VolumeAttachmentIdentity? = nil
+    var mountErrorCode: Int? = nil
 
-    var mounted: Bool { mountPoint != nil }
+    var mounted: Bool { mountPoint?.isEmpty == false }
     var displayName: String { name.isEmpty ? "Untitled" : name }
     var sizeText: String { ByteCount.string(sizeBytes) }
-    var usedFraction: Double { sizeBytes > 0 ? Double(usedBytes) / Double(sizeBytes) : 0 }
-    var readOnly: Bool { !writable }
-    var accessVerified: Bool { mountedFileSystem != "mntfs" || driverStatus != nil }
-    var accessText: String { accessVerified ? (readOnly ? "Read-only" : "Read & Write") : "Unverified" }
+    var usedFraction: Double? {
+        guard mounted, sizeBytes > 0, usedBytes > 0 || freeBytes > 0 else { return nil }
+        return Double(usedBytes) / Double(sizeBytes)
+    }
+    var access: VolumeAccess {
+        VolumeAccess(mounted: mounted, filesystem: mountedFileSystem,
+                     kernelReadOnly: kernelReadOnly, module: driverStatus)
+    }
+
+    var accessText: String {
+        if mounted { return access.title }
+        return mountErrorCode == nil ? "Mount to check" : "Unavailable"
+    }
+
+    var accessNote: String? {
+        guard isNTFS else { return nil }
+        switch access {
+        case .unmounted:
+            if let mountErrorCode {
+                return DiskMountError.mountFailureMessage(mountErrorCode, isNTFS: isNTFS)
+            }
+            return "Choose Mount to check access. If Windows is hibernating on this drive, resume Windows and shut it down fully first to avoid losing the saved session."
+        case .unverified:
+            return "MNtfs could not verify write access. Refresh the drive list or open Diagnostics."
+        case .readOnly:
+            if mountedFileSystem == "ntfs" {
+                return "macOS mounted this drive with its read-only NTFS driver. Check File System Extensions, then eject and reconnect the drive."
+            }
+            return driverStatus?.readOnlyExplanation ?? "This drive is read-only. Open Diagnostics to check the mount."
+        case .readWrite:
+            if let warning = driverStatus?.dirtyWriteWarning { return warning }
+            return driverStatus?.discardedExplanation.map {
+                $0 + " Connect it to Windows only after Windows has started. To avoid this, turn off Fast Startup and use Safely Remove in Windows."
+            }
+        }
+    }
 
     /// `isNTFS` is derived from the real mounted filesystem type (see
     /// `enumerate()`), so it stays correct even though diskutil labels our
@@ -170,6 +205,68 @@ struct VolumeItem: Identifiable, Hashable, Sendable {
     var formatDisplay: String {
         if isNTFS { return "Windows NTFS" }
         return fileSystem.isEmpty ? "Unknown" : fileSystem
+    }
+}
+
+/// diskutil verifyVolume can reject an unmounted FSKit volume with -69886
+/// before the module even runs. Ask MNtfs for its read-only state check.
+enum NTFSVerification {
+    enum Outcome: Equatable, Sendable {
+        case message(String)
+        case permissionDenied(VolumeAttachmentIdentity)
+    }
+
+    private static let executable = "/sbin/fsck_fskit"
+    private static let options = ["-t", "mntfs", "-n"]
+
+    // Only display/copy this command. Never run sudo from within the app.
+    static func terminalCommand(for target: VolumeAttachmentIdentity) -> String? {
+        guard VolumeAttachmentIdentity.isDevicePath(target.device) else { return nil }
+        return (["sudo", executable] + options + [target.device]).joined(separator: " ")
+    }
+
+    static func check(_ volume: VolumeItem, extensionState: FilesystemExtensionState,
+                      unmountedIdentity: (String) -> VolumeAttachmentIdentity? = {
+                          NativeDiskMountBackend.readIdentity(device: $0, requireUnmounted: true)
+                      },
+                      execute: (String, [String]) -> DiagnosticCommand.Result = {
+                          DiagnosticCommand.run($0, $1, timeout: 90)
+                      }) -> Outcome {
+        guard extensionState.isEnabled else { return .message("Verify could not start. " + extensionState.detail) }
+        guard volume.isNTFS, !volume.isSample, !volume.mounted,
+              let expected = volume.attachmentIdentity, expected.device == volume.device,
+              VolumeAttachmentIdentity.isDevicePath(volume.device),
+              let current = unmountedIdentity(volume.device), expected.matches(current) else {
+            return .message(DiskMountError.targetChanged.localizedDescription)
+        }
+        let result = execute(executable, options + [volume.device])
+        guard let status = result.status else {
+            return .message("The NTFS check could not start or timed out. Check the drive connection and File System Extensions.")
+        }
+        let message = String(decoding: result.output, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Some versions report the POSIX code in stderr. Preserve any
+        // findings from the module itself, even if it also returned EACCES.
+        if status != 0, !message.contains("MNtfs:"),
+           status == EACCES || message.range(of: #"\bDomain=NSPOSIXErrorDomain\s+Code=13\b"#,
+                                             options: .regularExpression) != nil {
+            return .permissionDenied(expected)
+        }
+        guard !message.isEmpty else {
+            return .message("FSKit returned no NTFS details (code \(status)). The volume state is unknown.")
+        }
+        // The module can return success with a Fast Startup warning, or
+        // EBUSY with specific safety flags. Preserve the actual findings.
+        if status == 0 { return .message(message) }
+        // startCheck uses EBUSY to reject unsafe states. The command also
+        // prints "Resource busy" twice even when the device is available.
+        let details: String
+        if status == EBUSY && message.contains("MNtfs:") {
+            details = message.split(separator: "\n").filter { !$0.hasPrefix("fsck_fskit:") }.joined(separator: "\n")
+        } else {
+            details = message
+        }
+        return .message("MNtfs could not confirm safe write access (code \(status)).\n\n" + details)
     }
 }
 
@@ -192,6 +289,7 @@ final class VolumeStore: ObservableObject {
     @Published private(set) var scanError: String?
     @Published private(set) var busyDevices: Set<String> = []
     @Published var actionMessage: String?
+    @Published var verificationDenied: VolumeAttachmentIdentity?
     let extensionMonitor = ExtensionStatusMonitor()
     @Published var verifying = false
     @Published var erasing = false
@@ -248,8 +346,9 @@ final class VolumeStore: ObservableObject {
             let report = await Task.detached(priority: .utility) {
                 let volumes = snapshot.enumerated().map { index, volume in
                     DiagnosticVolume(index: index + 1, mounted: volume.mounted,
-                        readOnly: volume.readOnly, filesystem: volume.mountedFileSystem,
-                        module: volume.mountPoint.flatMap { MountStatusReader.read(at: $0, device: volume.device) })
+                        kernelReadOnly: volume.kernelReadOnly, filesystem: volume.mountedFileSystem,
+                        module: volume.mountPoint.flatMap { MountStatusReader.read(at: $0, device: volume.device) },
+                        mountErrorCode: volume.mountErrorCode)
                 }
                 return Diagnostics.collect(volumes: volumes, extensionState: state)
             }.value
@@ -283,7 +382,7 @@ final class VolumeStore: ObservableObject {
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.checkExtension()
+                self?.refresh()
                 self?.autoRemountReadOnlyNTFS(force: true)
             }
         }
@@ -311,8 +410,8 @@ final class VolumeStore: ObservableObject {
                     copy.driverStatus = same ? volume.mountPoint.flatMap {
                         MountStatusReader.read(at: $0, device: volume.device)
                     } : nil
-                    let kernelWritable = volume.mountPoint.flatMap { Self.mountDetails($0) }.map { !$0.readOnly } ?? false
-                    copy.writable = kernelWritable && copy.driverStatus?.readOnly == false
+                    let details = volume.mountPoint.flatMap { Self.mountDetails($0) }
+                    copy.kernelReadOnly = same && details?.type == "mntfs" ? details?.readOnly : nil
                     return copy
                 }
             }.value
@@ -321,9 +420,9 @@ final class VolumeStore: ObservableObject {
                     $0.id == volume.id && $0.attachmentIdentity == volume.attachmentIdentity &&
                     $0.mountPoint == volume.mountPoint && $0.mountedFileSystem == "mntfs"
                 }) else { continue }
-                if ntfs[index].driverStatus != volume.driverStatus || ntfs[index].writable != volume.writable {
+                if ntfs[index].driverStatus != volume.driverStatus || ntfs[index].kernelReadOnly != volume.kernelReadOnly {
                     ntfs[index].driverStatus = volume.driverStatus
-                    ntfs[index].writable = volume.writable
+                    ntfs[index].kernelReadOnly = volume.kernelReadOnly
                 }
             }
             liveStatusInFlight = false
@@ -534,7 +633,13 @@ final class VolumeStore: ObservableObject {
 
     private func apply(_ all: [VolumeItem]) {
         usingSampleData = false
-        let items = all
+        let errors = diskMountService.mountErrors(forUnmounted: all.compactMap {
+            $0.mounted ? nil : $0.attachmentIdentity
+        })
+        var items = all
+        for index in items.indices where !items[index].mounted {
+            items[index].mountErrorCode = errors[items[index].device]
+        }
         ntfs = items.filter { $0.isNTFS }
         others = items.filter { !$0.isNTFS }
         if selectedID == nil || !items.contains(where: { $0.id == selectedID }) {
@@ -688,9 +793,6 @@ final class VolumeStore: ObservableObject {
             let details = mount.flatMap { Self.mountDetails($0) }
             let kfs = details?.type ?? ""
             let driverStatus = kfs == "mntfs" ? mount.flatMap { MountStatusReader.read(at: $0, device: dev) } : nil
-            let kernelWritable = details.map { !$0.readOnly }
-                ?? (info["WritableVolume"] as? NSNumber)?.boolValue ?? true
-            let writable = kernelWritable && (kfs != "mntfs" || driverStatus?.readOnly == false)
             let isNTFS: Bool
             if kfs == "mntfs" || kfs == "ntfs" {
                 isNTFS = true
@@ -718,7 +820,7 @@ final class VolumeStore: ObservableObject {
 
             items.append(VolumeItem(
                 id: id, name: name, sizeBytes: size, device: dev, fileSystem: fs,
-                content: content, mountPoint: mount, writable: writable,
+                content: content, mountPoint: mount, kernelReadOnly: details?.readOnly,
                 ejectable: ejectable, isNTFS: isNTFS, nobrowse: nobrowse,
                 usedBytes: used, freeBytes: free,
                 volumeUUID: info["VolumeUUID"] as? String,
@@ -761,7 +863,17 @@ final class VolumeStore: ObservableObject {
         busyDevices.insert(v.device)
         Task {
             do { try await diskMountService.setMounted(!v.mounted, identity: identity) }
-            catch { actionMessage = error.localizedDescription }
+            catch {
+                let failure = error as NSError
+                if !v.mounted && failure.domain == NSOSStatusErrorDomain {
+                    actionMessage = DiskMountError.mountFailureMessage(failure.code, isNTFS: v.isNTFS)
+                    if let detail = failure.userInfo[NSLocalizedDescriptionKey] as? String, !detail.isEmpty {
+                        actionMessage?.append("\n\n" + detail)
+                    }
+                } else {
+                    actionMessage = error.localizedDescription
+                }
+            }
             busyDevices.remove(v.device)
             diskOperations -= 1
             refresh()
@@ -769,7 +881,7 @@ final class VolumeStore: ObservableObject {
     }
 
     func verify(_ v: VolumeItem) {
-        guard actionable(v) else { return }
+        guard !verifying, actionable(v) else { return }
         guard v.mountedFileSystem != "mntfs" else {
             actionMessage = "Unmount this NTFS drive before verifying it. Use Diagnostics to inspect a mounted drive."
             return
@@ -777,15 +889,47 @@ final class VolumeStore: ObservableObject {
         diskOperations += 1
         busyDevices.insert(v.device)
         verifying = true
+        let extensionState = extensionMonitor.state
         Task.detached(priority: .userInitiated) {
-            let r = Self.run(["verifyVolume", v.device])
+            // A drive reconnected after a failed mount may have a new BSD
+            // name, or a different disk may now occupy the old one.
+            let result: NTFSVerification.Outcome
+            if v.isNTFS && !v.mounted {
+                result = NTFSVerification.check(v, extensionState: extensionState)
+            } else if let expected = v.attachmentIdentity,
+                      let current = NativeDiskMountBackend.readIdentity(device: v.device),
+                      expected.matches(current) {
+                let r = Self.run(["verifyVolume", v.device])
+                if !r.ok && r.text.contains("(-69886)") {
+                    result = .message("macOS could not start verification (-69886). The volume was not checked."
+                        + (v.isNTFS ? " Unmount the drive and choose Verify again." : ""))
+                } else {
+                    result = .message(r.text.isEmpty ? "No verification details were returned (code \(r.status))." : r.text)
+                }
+            } else {
+                result = .message(DiskMountError.targetChanged.localizedDescription)
+            }
             await MainActor.run {
                 self.diskOperations -= 1
                 self.busyDevices.remove(v.device)
                 self.verifying = false
-                self.actionMessage = r.text.isEmpty ? "No output." : r.text
+                switch result {
+                case .message(let text): self.actionMessage = text
+                case .permissionDenied(let target): self.verificationDenied = target
+                }
             }
         }
+    }
+
+    func copyVerificationCommand(for target: VolumeAttachmentIdentity) {
+        // A different disk may occupy the same device node while the alert is open.
+        guard let current = NativeDiskMountBackend.readIdentity(device: target.device, requireUnmounted: true),
+              target.matches(current), let command = NTFSVerification.terminalCommand(for: target) else {
+            actionMessage = DiskMountError.targetChanged.localizedDescription
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
     }
 
     // MARK: Erase / reformat as NTFS
@@ -966,7 +1110,7 @@ final class VolumeStore: ObservableObject {
             let used = Int64(Double(size) * usedFrac)
             return VolumeItem(id: id, name: n, sizeBytes: size, device: "", fileSystem: fs,
                               content: "", mountPoint: mounted ? "/Volumes/\(n)" : nil,
-                              writable: !ro, ejectable: eject, isNTFS: ntfs, nobrowse: nobrowse,
+                              kernelReadOnly: mounted ? ro : nil, ejectable: eject, isNTFS: ntfs, nobrowse: nobrowse,
                               usedBytes: used, freeBytes: size - used, isSample: true)
         }
         return [
@@ -987,16 +1131,47 @@ final class VolumeStore: ObservableObject {
 
 // MARK: - Sidebar
 
+private extension VolumeAccess {
+    var title: String {
+        switch self {
+        case .unmounted: "Not mounted"
+        case .unverified: "Unverified"
+        case .readOnly: "Read-only"
+        case .readWrite: "Read & Write"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .unmounted: "minus.circle"
+        case .unverified: "questionmark.circle"
+        case .readOnly: "lock.fill"
+        case .readWrite: "square.and.pencil"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .unmounted: UI.dim
+        case .unverified: UI.amber
+        case .readOnly: Color(0xff8f8f)
+        case .readWrite: Color(0x62e6a4)
+        }
+    }
+}
+
 private struct MicroBar: View {
-    var fraction: Double
+    var fraction: Double?
     var ntfs: Bool
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.08))
-                Capsule()
-                    .fill(ntfs ? AnyShapeStyle(UI.ntfsGrad) : AnyShapeStyle(Color(0x59708a)))
-                    .frame(width: max(3, g.size.width * fraction))
+                if let fraction {
+                    Capsule()
+                        .fill(ntfs ? AnyShapeStyle(UI.ntfsGrad) : AnyShapeStyle(Color(0x59708a)))
+                        .frame(width: max(3, g.size.width * fraction))
+                }
             }
         }
         .frame(height: 3)
@@ -1046,10 +1221,11 @@ private struct VolumeRow: View {
                     Text(v.displayName).font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(UI.text).lineLimit(1)
                     Spacer(minLength: 0)
-                    Image(systemName: v.readOnly ? "lock.fill" : "square.and.pencil")
+                    Image(systemName: v.access.icon)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(v.readOnly ? Color(0xff8f8f) : Color(0x62e6a4))
-                        .help(v.readOnly ? "Read-only" : "Read & Write")
+                        .foregroundStyle(v.access.color)
+                        .accessibilityLabel(v.access.title)
+                        .help(v.access.title)
                     if v.nobrowse { Badge(text: "hidden", kind: .amber) }
                 }
                 HStack(spacing: 6) {
@@ -1232,11 +1408,9 @@ private struct PillButton: View {
     }
 }
 
-enum AccessKind { case none, ro, rw }
-
 private struct InfoRow: View {
     let k: String; let v: String; var link = false; var good = false
-    var access: AccessKind = .none
+    var access: VolumeAccess?
     var body: some View {
         HStack(spacing: 10) {
             Text(k).font(.system(size: 12.5)).foregroundStyle(UI.dim)
@@ -1246,14 +1420,15 @@ private struct InfoRow: View {
                     Circle().fill(UI.green).frame(width: 7, height: 7)
                     Text(v)
                 }.font(.system(size: 12.5, weight: .medium)).foregroundStyle(UI.text)
-            } else if access != .none {
+            } else if let access {
                 HStack(spacing: 6) {
-                    Image(systemName: access == .ro ? "lock.fill" : "square.and.pencil")
+                    Image(systemName: access.icon)
                         .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
                     Text(v)
                 }
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(access == .ro ? Color(0xff8f8f) : Color(0x37d07f))
+                .foregroundStyle(access.color)
             } else {
                 Text(v).font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(link ? UI.accent : UI.text)
@@ -1265,22 +1440,20 @@ private struct InfoRow: View {
     }
 }
 
-/// Prominent read/write pill near the volume title. No cryptic "RO" text.
 private struct AccessBadge: View {
-    let readOnly: Bool
-    var verified = true
+    let access: VolumeAccess
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: readOnly ? "lock.fill" : "square.and.pencil")
+            Image(systemName: access.icon)
                 .font(.system(size: 10, weight: .bold))
-            Text(verified ? (readOnly ? "Read-Only" : "Read & Write") : "Unverified")
+                .accessibilityHidden(true)
+            Text(access.title)
                 .font(.system(size: 11, weight: .bold))
         }
-        .foregroundStyle(readOnly ? Color(0xffb0b0) : Color(0x62e6a4))
+        .foregroundStyle(access.color)
         .padding(.horizontal, 9).padding(.vertical, 4)
-        .background(Capsule().fill((readOnly ? Color(0xff6f6f) : Color(0x37d07f)).opacity(0.16)))
-        .overlay(Capsule().stroke((readOnly ? Color(0xff6f6f) : Color(0x37d07f)).opacity(0.35),
-                                  lineWidth: 1))
+        .background(Capsule().fill(access.color.opacity(0.16)))
+        .overlay(Capsule().stroke(access.color.opacity(0.35), lineWidth: 1))
     }
 }
 
@@ -1356,23 +1529,25 @@ private struct DetailPane: View {
                     HStack(spacing: 9) {
                         Text(v.formatDisplay)
                             .font(.system(size: 12.5, weight: .medium)).foregroundStyle(UI.dim)
-                        AccessBadge(readOnly: v.readOnly, verified: v.accessVerified)
+                        AccessBadge(access: v.access)
                     }
                 }
                 Spacer()
                 HStack(spacing: 9) {
                     // Sample rows are display-only: no diskutil action may run.
                     let sampleOnly = v.isSample || store.usingSampleData || store.busyDevices.contains(v.device)
+                    let suggestVerify = !v.mounted && v.mountErrorCode == DiskMountError.volumeCheckFailed
                     // The boot volume at "/" can't be unmounted; hide the control.
                     if v.mountPoint != "/" {
                         PillButton(icon: v.mounted ? "eject.fill" : "arrow.down.circle.fill",
-                                   label: v.mounted ? "Unmount" : "Mount", prominent: true,
+                                   label: v.mounted ? "Unmount" : "Mount", prominent: !suggestVerify,
                                    disabled: sampleOnly) {
                             store.toggleMount(v)
                         }
                     }
                     PillButton(icon: "checkmark.shield",
                                label: store.verifying ? "Verifying…" : "Verify",
+                               prominent: suggestVerify,
                                disabled: sampleOnly,
                                busy: store.verifying) {
                         store.verify(v)
@@ -1392,28 +1567,24 @@ private struct DetailPane: View {
             .overlay(alignment: .bottom) { Rectangle().fill(UI.line).frame(height: 1) }
 
             // hero: capacity ring + info
-            if v.isNTFS && v.mounted && v.readOnly {
-                Label(v.driverStatus?.readOnlyExplanation ?? "This drive is read-only. The reason has not been verified. Check write protection, eject and reconnect the drive, and run chkdsk /f on Windows if repair is needed.",
-                      systemImage: "lock.shield")
+            if let note = v.accessNote {
+                let warning = v.access == .readOnly || v.access == .unverified || v.mountErrorCode != nil
+                    || v.driverStatus?.writableWithDirtyFlag == true
+                Label(note, systemImage: warning ? "exclamationmark.triangle" : "info.circle")
                     .font(.system(size: 12))
-                    .foregroundStyle(UI.amber)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 34).padding(.top, 16)
-            } else if v.isNTFS && v.mounted, let note = v.driverStatus?.discardedExplanation {
-                Label(note + " Connect it to Windows only after Windows has started. To avoid this, turn off Fast Startup and use Safely Remove in Windows.",
-                      systemImage: "info.circle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(UI.dim)
+                    .foregroundStyle(warning ? UI.amber : UI.dim)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 34).padding(.top, 16)
             }
             HStack(alignment: .top, spacing: 44) {
                 VStack(spacing: 14) {
                     CapacityRing(fraction: v.usedFraction, size: 168, volume: v)
-                    VStack(spacing: 3) {
-                        Text("\(Int((v.usedFraction * 100).rounded()))%")
-                            .font(.system(size: 20, weight: .bold)).foregroundStyle(UI.text)
-                        Text("used").font(.system(size: 11.5)).foregroundStyle(UI.faint)
+                    if let fraction = v.usedFraction {
+                        VStack(spacing: 3) {
+                            Text("\(Int((fraction * 100).rounded()))%")
+                                .font(.system(size: 20, weight: .bold)).foregroundStyle(UI.text)
+                            Text("used").font(.system(size: 11.5)).foregroundStyle(UI.faint)
+                        }
                     }
                 }
                 .frame(width: 200)
@@ -1422,8 +1593,7 @@ private struct DetailPane: View {
                     InfoRow(k: "Status", v: v.mounted ? "Mounted" : "Not mounted", good: v.mounted)
                     InfoRow(k: "Device", v: v.device.isEmpty ? "—" : v.device)
                     InfoRow(k: "Format", v: v.formatDisplay)
-                    InfoRow(k: "Access", v: v.accessText,
-                            access: v.readOnly ? .ro : .rw)
+                    InfoRow(k: "Access", v: v.accessText, access: v.mounted ? v.access : nil)
                     InfoRow(k: "Location", v: v.mountPoint ?? "—", link: v.mounted)
                     capacityLegend(v).padding(.top, 16)
                 }
@@ -1438,8 +1608,8 @@ private struct DetailPane: View {
 
     private func capacityLegend(_ v: VolumeItem) -> some View {
         HStack(spacing: 22) {
-            legend(UI.accent, "Used", ByteCount.string(v.usedBytes))
-            legend(Color.white.opacity(0.14), "Free", ByteCount.string(v.freeBytes))
+            legend(UI.accent, "Used", v.usedFraction == nil ? "—" : ByteCount.string(v.usedBytes))
+            legend(Color.white.opacity(0.14), "Free", v.usedFraction == nil ? "—" : ByteCount.string(v.freeBytes))
             legend(.clear, "Total", ByteCount.string(v.sizeBytes))
         }
     }
@@ -1505,6 +1675,16 @@ struct ContentView: View {
             Button("OK", role: .cancel) { store.actionMessage = nil }
         } message: {
             Text(store.actionMessage ?? "")
+        }
+        .alert("macOS denied access to this drive", isPresented: Binding(
+            get: { store.verificationDenied != nil },
+            set: { if !$0 { store.verificationDenied = nil } }),
+            presenting: store.verificationDenied) { target in
+            Button("Copy Command") { store.copyVerificationCommand(for: target) }
+            Button("Cancel", role: .cancel) {}
+        } message: { target in
+            Text("Verify returned no NTFS results (code 13). An administrator can retry this read-only check in Terminal. Confirm the drive is still unmounted and the Device matches before running it.\n\n"
+                 + (NTFSVerification.terminalCommand(for: target) ?? ""))
         }
         .alert("Show NTFS drives correctly?", isPresented: Binding(
             get: { store.offerLabelSupport },

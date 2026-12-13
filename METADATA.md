@@ -68,5 +68,14 @@ JSON; **Save JSON…** writes only to the location you select. Reports include
 app/OS version, platform support, extension registration/live evidence, signature
 verification, effective mount state and I/O counters. Registration without a live
 module response is reported as unknown activation rather than a healthy mount.
+In report schema 2, a volume without a verified access mode omits `readOnly`.
+For unmounted volumes, `mountErrorCode` records the last failed MNtfs mount
+request for that attachment, when available. The live module attribute still
+uses schema 1.
+
+For a writable volume, `safetyFlags: 1` means MNtfs allowed writing with
+the NTFS dirty flag still set. The report marks this as a warning. The
+driver does not include the dirty bit in `discardedWindowState`. Other
+nonzero flag combinations require read-only access.
 Raw tool output, drive labels, device IDs, UUIDs, local paths and network identity
 are excluded. No report is sent automatically.

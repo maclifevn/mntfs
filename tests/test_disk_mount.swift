@@ -1,16 +1,21 @@
+import DiskArbitration
 import Foundation
 
 @MainActor private final class MockDiskBackend: DiskMountBackend {
     var current: VolumeAttachmentIdentity?
     var afterUnmount: (() -> Void)?
     var unmountError: Error?
+    var mountError: Error?
     var pauseUnmount = false
     var pending: CheckedContinuation<Void, Never>?
     var mounts = 0
     var unmounts = 0
     init(_ current: VolumeAttachmentIdentity) { self.current = current }
     func identity(for device: String) -> VolumeAttachmentIdentity? { current }
-    func mount(_ expected: VolumeAttachmentIdentity) async throws { mounts += 1 }
+    func mount(_ expected: VolumeAttachmentIdentity) async throws {
+        mounts += 1
+        if let mountError { throw mountError }
+    }
     func unmount(_ expected: VolumeAttachmentIdentity) async throws {
         unmounts += 1
         if let unmountError { throw unmountError }
@@ -69,6 +74,33 @@ import Foundation
         backend.pending?.resume(); backend.pending = nil
         try await first.value
         precondition(backend.mounts == 2)
-        print("Disk mount tests passed (attachment replacement before/after unmount, busy, write protection, serialization; no real disks)")
+
+        // An automatic takeover can finish unmounting and then fail to mount.
+        // Keep the code through rescans but never attribute it to a new disk.
+        backend.pauseUnmount = false
+        precondition(DiskMountError.volumeCheckFailed == 49244)
+        backend.mountError = NSError(domain: NSOSStatusErrorDomain, code: 49244)
+        let attempts = backend.mounts
+        do { try await service.remount(selected, requireWritable: true); preconditionFailure("Mount error suppressed") }
+        catch { precondition((error as NSError).code == 49244) }
+        precondition(backend.mounts == attempts + 1, "A failed check must not trigger a forced retry")
+        precondition(service.mountErrors(forUnmounted: [selected])[selected.device] == 49244)
+        precondition(service.mountErrors(forUnmounted: [identity(11)]).isEmpty)
+        precondition(service.mountErrors(forUnmounted: [selected]).isEmpty)
+
+        backend.mountError = NSError(domain: NSOSStatusErrorDomain, code: kDAReturnBusy,
+            userInfo: [NSLocalizedDescriptionKey: "Busy /Volumes/Private Drive"])
+        do { try await service.setMounted(true, identity: selected); preconditionFailure("Mount error suppressed") }
+        catch { precondition((error as NSError).code == kDAReturnBusy) }
+        let code = service.mountErrors(forUnmounted: [selected])[selected.device]!
+        let message = DiskMountError.mountFailureMessage(code, isNTFS: true)
+        precondition(code == kDAReturnBusy && message.contains("busy"))
+        precondition(!message.contains("Private Drive"))
+        precondition(DiskMountError.mountFailureMessage(kDAReturnNotWritable, isNTFS: true).contains("write protection"))
+        precondition(!DiskMountError.mountFailureMessage(49244, isNTFS: false).contains("Windows"))
+        backend.mountError = nil
+        try await service.setMounted(true, identity: selected)
+        precondition(service.mountErrors(forUnmounted: [selected]).isEmpty)
+        print("Disk mount tests passed (attachment replacement, busy, write protection, serialization, mount errors and retry; no real disks)")
     }
 }

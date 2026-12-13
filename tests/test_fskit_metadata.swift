@@ -33,8 +33,73 @@ private final class ImageResource: BlockResourceIO {
 
 @main
 struct FSKitMetadataRegression {
+    static func testDirtyMount(_ path: String, flags: UInt32, requestedRO: Bool = false,
+                               mountOptions: [String] = [], failedRead: Bool = false) {
+        let resource = ImageResource(path)
+        let device = BlockDevice(resource: resource)
+        var error: Int32 = 0
+        let handle = fntfs_mount(device.opaque, devPread, devPwrite, devFlush,
+            device.sizeBytes, 512, requestedRO, nil, nil, &error)!
+        precondition(fntfs_is_readonly(handle))
+        let volume = NTFSVolume(device: device, readOnly: true, vol: handle, name: "Dirty", serial: 1)
+        let root = NTFSItem(inum: fntfs_root_inum(), type: .directory)
+        if failedRead { device.record(.read, error: EIO) }
+        volume.enableWriting(discarding: UInt32(FNTFS_VSTATE_DISCARDABLE), mountOptions: mountOptions)
+        let writable = flags == 1 && !requestedRO && mountOptions.isEmpty && !failedRead
+        if #available(macOS 26.4, *) {
+            precondition(volume.requestedMountOptions.contains(.readOnly) == !writable)
+        }
+        var observed: NTFSMountStatus?
+        volume.getXattr(named: FSFileName(string: NTFSMountStatus.attributeName), of: root) { data, err in
+            precondition(err == nil)
+            observed = try! JSONDecoder().decode(NTFSMountStatus.self, from: data!)
+        }
+        let status = observed!
+        precondition(status.isConsistent && status.readOnly == !writable && status.discardedWindowState == nil)
+        precondition(status.safetyFlags == (flags | (requestedRO ? 16 : 0)))
+        precondition(status.writableWithDirtyFlag == writable)
+        let attrs = FSItem.SetAttributesRequest()
+        attrs.invalidateAllProperties()
+        var created: FSItem?
+        volume.createItem(named: FSFileName(string: "from-fskit.txt"), type: .file, inDirectory: root,
+                          attributes: attrs) { item, _, err in
+            if writable { precondition(err == nil && item != nil) }
+            else { precondition((err as NSError?)?.code == Int(EROFS)) }
+            created = item
+        }
+        if writable {
+            volume.write(contents: Data("FSKit".utf8), to: created!, at: 0) { n, err in
+                precondition(n == 5 && err == nil)
+            }
+            volume.synchronize(flags: .wait) { precondition($0 == nil) }
+        }
+        precondition(volume.shutdownVolume() == 0)
+        if !writable { precondition(device.ioStatistics.writeCalls == 0) }
+        var after: UInt32 = 0
+        precondition(fntfs_check_state(device.opaque, devPread, device.sizeBytes, 512, &after) == 0 && after == flags)
+        if writable {
+            let check = fntfs_mount(device.opaque, devPread, nil, nil, device.sizeBytes, 512, true, nil, nil, &error)!
+            var file = fntfs_attrs()
+            precondition(fntfs_lookup(check, fntfs_root_inum(), "from-fskit.txt", &file) == 0)
+            var data = [UInt8](repeating: 0, count: 5)
+            precondition(fntfs_read(check, file.inum, &data, 5, 0) == 5 && data == Array("FSKit".utf8))
+            precondition(fntfs_unmount(check) == 0)
+        }
+    }
+
     static func main() throws {
-        precondition(CommandLine.arguments.count == 2)
+        precondition(CommandLine.arguments.count == 4)
+        for flags: UInt32 in 1...31 {
+            precondition(NTFSVolume.canEnableWriting(state: flags) == [1, 2, 4, 6].contains(flags))
+        }
+        precondition(!NTFSVolume.canEnableWriting(state: 0x80000001))
+        let dirty = CommandLine.arguments[2]
+        testDirtyMount(dirty, flags: 1, requestedRO: true)
+        testDirtyMount(dirty, flags: 1, mountOptions: ["-o ro"])
+        testDirtyMount(dirty, flags: 1, failedRead: true)
+        testDirtyMount(CommandLine.arguments[3], flags: 7)
+        testDirtyMount(dirty, flags: 1)
+        print("FSKit dirty mount tests passed (read-only overrides, I/O error, mixed flags, write, readback, dirty bit retained)")
         let resource = ImageResource(CommandLine.arguments[1])
         let device = BlockDevice(resource: resource)
         var error: Int32 = 0

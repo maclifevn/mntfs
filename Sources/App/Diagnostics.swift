@@ -1,6 +1,23 @@
 import Foundation
 import Darwin
 
+/// Extension enablement is independent of access to a particular mount.
+/// Both the UI and diagnostics need the kernel flags and, for MNtfs, the
+/// live driver state (writes can stop even on a read/write kernel mount).
+enum VolumeAccess: Equatable, Sendable {
+    case unmounted, unverified, readOnly, readWrite
+
+    init(mounted: Bool, filesystem: String, kernelReadOnly: Bool?, module: NTFSMountStatus?) {
+        guard mounted else { self = .unmounted; return }
+        if filesystem == "mntfs" {
+            guard let module, module.isConsistent else { self = .unverified; return }
+            if module.readOnly { self = .readOnly; return }
+        }
+        guard let kernelReadOnly else { self = .unverified; return }
+        self = kernelReadOnly ? .readOnly : .readWrite
+    }
+}
+
 enum MountStatusReader {
     static func read(at path: String, device: String? = nil) -> NTFSMountStatus? {
         var fs = statfs()
@@ -38,17 +55,24 @@ struct DiagnosticCheck: Codable, Equatable, Sendable {
 struct DiagnosticVolume: Codable, Equatable, Sendable {
     let index: Int
     let mounted: Bool
-    let readOnly: Bool
+    let readOnly: Bool?
     let filesystem: String
     let module: NTFSMountStatus?
+    let mountErrorCode: Int?
 
-    init(index: Int, mounted: Bool, readOnly: Bool, filesystem: String,
-         module: NTFSMountStatus?) {
+    init(index: Int, mounted: Bool, kernelReadOnly: Bool?, filesystem: String,
+         module: NTFSMountStatus?, mountErrorCode: Int? = nil) {
         self.index = index
         self.mounted = mounted
-        self.readOnly = readOnly || module?.readOnly == true
-        self.filesystem = ["mntfs", "ntfs"].contains(filesystem) ? filesystem : "unknown"
-        self.module = module?.isConsistent == true ? module : nil
+        self.filesystem = mounted && ["mntfs", "ntfs"].contains(filesystem) ? filesystem : "unknown"
+        self.module = self.filesystem == "mntfs" && module?.isConsistent == true ? module : nil
+        self.mountErrorCode = mounted ? nil : mountErrorCode
+        switch VolumeAccess(mounted: mounted, filesystem: self.filesystem,
+                            kernelReadOnly: kernelReadOnly, module: self.module) {
+        case .readOnly: readOnly = true
+        case .readWrite: readOnly = false
+        case .unmounted, .unverified: readOnly = nil
+        }
     }
 }
 
@@ -114,22 +138,31 @@ struct DiagnosticReport: Codable, Identifiable, Sendable {
         for volume in volumes {
             let detail: String
             let status: DiagnosticCheck.Status
-            if !volume.mounted {
-                status = .unknown; detail = "Not mounted."
-            } else if let module = volume.module {
+            if let code = volume.mountErrorCode {
+                status = .error
+                detail = "Not mounted. " + DiskMountError.mountFailureMessage(code, isNTFS: true)
+            } else if !volume.mounted {
+                status = .unknown
+                detail = "Not mounted. Select Mount to check access."
+            } else if volume.filesystem == "ntfs", volume.readOnly == true {
+                status = .warning
+                detail = "Mounted with the macOS read-only NTFS driver."
+            } else if let module = volume.module, let readOnly = volume.readOnly {
                 let errors = module.io.readErrors + module.io.writeErrors + module.io.flushErrors
-                status = volume.readOnly || errors > 0 ? .warning : .ok
-                detail = (volume.readOnly ? module.readOnlyExplanation
-                          : module.discardedExplanation.map { "Mounted read/write. " + $0 }
-                            ?? "Mounted read/write; mount-time safety check passed.") +
+                status = readOnly || errors > 0 || module.writableWithDirtyFlag ? .warning : .ok
+                detail = (readOnly ? module.readOnlyExplanation
+                          : module.dirtyWriteWarning
+                            ?? module.discardedExplanation.map { "Mounted read/write. " + $0 }
+                            ?? "Mounted read/write. Mount-time safety check passed.") +
                     " I/O errors: \(errors); flush calls: \(module.io.flushCalls)."
             } else {
                 status = .unknown
-                detail = "Live MNtfs status unavailable. The mount mode alone does not identify the reason for read-only access."
+                detail = "Write access could not be verified. Refresh the drive list and collect diagnostics again."
             }
             checks.append(DiagnosticCheck(name: "NTFS volume \(volume.index)", status: status, detail: detail))
         }
-        return DiagnosticReport(schemaVersion: 1, generatedAt: ISO8601DateFormatter().string(from: Date()),
+        // v2 omits readOnly when there is no verified mount mode.
+        return DiagnosticReport(schemaVersion: 2, generatedAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion, macOSVersion: "\(system.majorVersion).\(system.minorVersion).\(system.patchVersion)",
             architecture: architecture, checks: checks, volumes: volumes)
     }

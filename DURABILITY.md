@@ -1,15 +1,21 @@
 # Synchronization and failure handling
 
 MNtfs checks the dirty bit, hibernation image and NTFS journal through a
-read-only device before requesting write access. Unsafe or unknown state
-keeps the volume read-only, except Windows Fast Startup / hibernation state:
-as in MNtfs 0.1.1, when an unclosed journal and/or a hibernation image are the
+read-only device before requesting write access. When the dirty bit is the only
+finding, the extension accepts the pre-mount check. It opens read-only first
+and waits for the mount options. On a writable request it rechecks the state
+and opens for writing only if the dirty bit is still the sole finding. The
+dirty bit stays set, automatic ghost cleanup is skipped, and the live status
+continues to report bit 0. This can expose inconsistent metadata to writes
+and cause data loss. A second warning blocks this path.
+
+When an unclosed journal and/or a hibernation image are the
 only unsafe state, a read-write mount resets the journal (no replay), flushes,
 then deletes `hiberfil.sys` and flushes again, inspects the volume again and
 mounts it read-write. The journal goes first so no metadata changes while a
 live Windows journal could replay over it. A failed pass keeps the volume
 read-only even if it then reads clean. A requested read-only mount changes
-nothing, and a dirty or unverifiable volume is never made writable. On macOS
+nothing. An unverifiable volume stays read-only. On macOS
 before 26.4 FSKit cannot downgrade a mount to read-only, so if that pass fails
 there the mount looks writable but rejects writes. The check is a mount-state
 check, not a full consistency scan.
@@ -51,6 +57,10 @@ Always eject before disconnecting a drive.
   mounts read-write with file data intact. Injected flush and write failures
   during the pass keep the volume read-only, and a failure after the journal
   reset leaves `hiberfil.sys` in place.
+- The dirty reopen creates a file, flushes and reads back both old and new
+  content with the flag intact. Dirty plus hibernation, a Windows journal,
+  or an unreadable journal stays byte-for-byte unchanged. FSKit tests cover
+  read-only options, failed reads, write access and the live warning.
 - After successful sync, a child exits without unmounting. A fresh mount
   verifies the complete payload and logical file size.
 - Injected flush failures and device disappearance reach sync/unmount callers.

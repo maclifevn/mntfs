@@ -39,9 +39,19 @@ struct NTFSMountStatus: Codable, Hashable, Sendable {
         self.io = io
     }
 
+    /// A writable dirty mount retains bit 0. It never discards Windows state.
+    var writableWithDirtyFlag: Bool {
+        !readOnly && safetyFlags == 1 && discardedWindowState == nil && failureError == nil
+    }
+
+    var dirtyWriteWarning: String? {
+        guard writableWithDirtyFlag else { return nil }
+        return "Writing is enabled with the NTFS dirty flag still set. Writing may cause data loss. Back up important files and check the drive in Windows."
+    }
+
     var isConsistent: Bool {
         schemaVersion == 1 && safetyFlags & ~UInt32(31) == 0 &&
-        (readOnly || safetyFlags == 0) &&
+        (readOnly || safetyFlags == 0 || writableWithDirtyFlag) &&
         (failureError.map { $0 > 0 && readOnly } ?? true) &&
         synchronization == "fskit-resource-buffer" && hardwareCacheFlush == "not-exposed" &&
         [io.readCalls, io.writeCalls, io.flushCalls, io.readErrors,
@@ -67,7 +77,7 @@ struct NTFSMountStatus: Codable, Hashable, Sendable {
                 + "Eject it and check it in Windows before allowing further writes."
         }
         var reasons: [String] = []
-        if safetyFlags & 1 != 0 { reasons.append("Windows marked this volume as needing repair") }
+        if safetyFlags & 1 != 0 { reasons.append("the NTFS dirty flag is set") }
         if safetyFlags & 2 != 0 { reasons.append("a Windows hibernation image is present") }
         if safetyFlags & 4 != 0 {
             reasons.append("Windows left the NTFS journal open (Fast Startup, or the drive was unplugged without Safely Remove)")
@@ -77,16 +87,14 @@ struct NTFSMountStatus: Codable, Hashable, Sendable {
         // Bit 16: macOS asked for a read-only mount (write-protected device or
         // a read-only request). MNtfs then changes nothing; the other bits are
         // what it found.
-        if safetyFlags & 16 != 0 {
-            let base = "Read-only access was requested or the device is write-protected."
-            return reasons.isEmpty ? base
-                : base + " The drive also reports: " + reasons.joined(separator: "; ") + "."
-        }
-        if reasons.isEmpty { return "Read-only access was requested or the device is write-protected." + discarded }
-        var text = "Kept read-only: " + reasons.joined(separator: "; ") + "." + discarded
+        let requested = safetyFlags & 16 != 0
+        let base = "Read-only access was requested or the device is write-protected."
+        if reasons.isEmpty { return base + discarded }
+        var text = (requested ? base + " The drive also reports: " : "Kept read-only: ")
+            + reasons.joined(separator: "; ") + "." + discarded
         if safetyFlags & 1 != 0 {
-            text += " Run chkdsk /f on this drive in Windows, then eject it safely."
-        } else {
+            text += " Back up important files, then check this drive with chkdsk in Windows. Use /f if repair is needed."
+        } else if !requested {
             text += " Shut Windows down fully (turn off Fast Startup), use Safely Remove before unplugging, and run chkdsk /f on Windows if it reports problems."
         }
         return text

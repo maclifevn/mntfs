@@ -26,7 +26,7 @@ make_image() {
 
 compile_c tests/test_mount_policy.c Sources/FSModule/Bridge/fntfs.c \
     -o "$TASK_TMP/test_mount_policy"
-for state in dirty hibernate journal v2journal both; do
+for state in dirty hibernate journal v2journal both dirty-hibernate dirty-journal dirty-v2journal dirty-both; do
     make_image "$TASK_TMP/$state.img"
     "$TASK_TMP/test_mount_policy" "$TASK_TMP/$state.img" "$state"
 done
@@ -88,7 +88,7 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     tests/test_fskit_metadata.swift "$TASK_TMP/fntfs.o" "$LIB" \
     -framework CoreFoundation -o "$TASK_TMP/test_fskit_metadata"
 make_image "$TASK_TMP/fskit-metadata.img"
-"$TASK_TMP/test_fskit_metadata" "$TASK_TMP/fskit-metadata.img"
+"$TASK_TMP/test_fskit_metadata" "$TASK_TMP/fskit-metadata.img" "$TASK_TMP/dirty.img" "$TASK_TMP/dirty-both.img"
 
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
@@ -111,23 +111,18 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
     Sources/Shared/NTFSStatus.swift Sources/App/ExtensionStatus.swift Sources/App/Diagnostics.swift \
-    tests/test_diagnostics.swift -o "$TASK_TMP/test_diagnostics"
+    Sources/App/DiskMountService.swift tests/test_diagnostics.swift -o "$TASK_TMP/test_diagnostics"
 "$TASK_TMP/test_diagnostics"
 
-xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
-    -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
-    Sources/Shared/NTFSStatus.swift Sources/App/ExtensionStatus.swift Sources/App/Diagnostics.swift \
-    Sources/App/DiskMountService.swift Sources/App/SnapshotRefreshCoordinator.swift \
-    Sources/App/ContentView.swift Sources/App/UpdateSafety.swift \
-    tests/test_erase.swift -o "$TASK_TMP/test_erase"
-"$TASK_TMP/test_erase"
-xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
-    -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
-    Sources/Shared/NTFSStatus.swift Sources/App/ExtensionStatus.swift Sources/App/Diagnostics.swift \
-    Sources/App/DiskMountService.swift Sources/App/SnapshotRefreshCoordinator.swift \
-    Sources/App/ContentView.swift Sources/App/UpdateSafety.swift \
-    tests/test_label_support.swift -o "$TASK_TMP/test_label_support"
-"$TASK_TMP/test_label_support"
+for suite in test_volume_access test_erase test_label_support; do
+    xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
+        -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
+        Sources/Shared/NTFSStatus.swift Sources/App/ExtensionStatus.swift Sources/App/Diagnostics.swift \
+        Sources/App/DiskMountService.swift Sources/App/SnapshotRefreshCoordinator.swift \
+        Sources/App/ContentView.swift Sources/App/UpdateSafety.swift \
+        "tests/$suite.swift" -o "$TASK_TMP/$suite"
+    "$TASK_TMP/$suite"
+done
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
     Sources/App/UpdateSafety.swift tests/test_updates.swift -o "$TASK_TMP/test_updates"

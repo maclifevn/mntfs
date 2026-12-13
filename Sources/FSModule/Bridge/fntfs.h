@@ -90,9 +90,8 @@ enum {
    does this after the pre-mount check (startCheck) fails, so the bits above
    are still inspected and reported to explain why. */
 #define FNTFS_VSTATE_RO_REQUESTED (1u << 4)
-/* Windows states MNtfs discards to mount read-write (as MNtfs 0.1.1 did):
-   the Fast Startup / unclosed journal and the hibernation image. A dirty or
-   unverifiable volume is never writable. */
+/* Never discard a dirty flag. A dirty flag combined with any other state
+   also forbids resetting the journal or deleting the hibernation image. */
 #define FNTFS_VSTATE_DISCARDABLE (FNTFS_VSTATE_HIBERNATED | FNTFS_VSTATE_LOG_DIRTY)
 
 /*
@@ -113,7 +112,7 @@ int fntfs_probe(void *_Nullable ctx, fntfs_pread_cb _Nonnull pread_cb,
                 char *_Nonnull name_out, uint64_t *_Nonnull serial_out);
 
 /*
- * Mount. A requested writable mount falls back to read-only if the dirty bit,
+ * Initial open. A requested writable mount falls back to read-only if the dirty bit,
  * hibernation image or journal is unsafe/unknown. Never resets the journal or
  * removes hiberfil.sys. Query the effective mode with fntfs_is_readonly.
  * On success returns a volume handle and fills name/serial.
@@ -128,6 +127,16 @@ fntfs_vol *_Nullable fntfs_mount(void *_Nullable ctx,
                                  char *_Nullable name_out,
                                  uint64_t *_Nullable serial_out,
                                  int *_Nonnull err_out);
+
+/* After FSKit has supplied its mount options, reopen a dirty volume for
+   writing only if a new read-only check still finds exactly the dirty bit.
+   Retain the bit on disk and in the reported state. Never discard anything. */
+fntfs_vol *_Nullable fntfs_mount_dirty(void *_Nullable ctx,
+                                      fntfs_pread_cb _Nonnull pread_cb,
+                                      fntfs_pwrite_cb _Nonnull pwrite_cb,
+                                      fntfs_flush_cb _Nonnull flush_cb,
+                                      uint64_t dev_size, uint32_t sector_size,
+                                      int *_Nonnull err_out);
 
 /*
  * A writable mount that discards the Windows state bits in `discard` (masked

@@ -12,20 +12,22 @@ Runs at Full Security on Apple Silicon (developed on macOS 26 / M5).
 ## Features
 
 - Read **and write** NTFS volumes through Apple's official FSKit plumbing.
-- Writes to drives left in **Windows Fast Startup / hibernation**: the dirty
-  flag, hibernation image and journal are inspected before allowing writes,
-  and such drives are made writable automatically: `$LogFile` is reset (not
-  replayed) and, if present on the drive, `hiberfil.sys` is deleted, so a
-  hibernated Windows session is lost. This includes drives unplugged from
-  Windows without Safely Remove. After writing from the Mac, connect the drive
-  to Windows only after Windows has started; turning off Fast Startup avoids
-  the issue. Dirty or unverifiable
-  volumes stay read-only, and MNtfs shows the actual reason; run `chkdsk /f`
-  on Windows when repair is needed. The state check is not a full filesystem
-  verification or journal replay.
-- Runs in the menu bar, starts at login, and **auto-mounts NTFS drives writable
-  at boot** — clean drives, and drives Windows left in Fast Startup /
-  hibernation state (see above) — no reopening the app or replugging.
+- **Automatic writes with the NTFS dirty flag.** If the dirty flag is the only
+  finding, MNtfs enables writes on every writable drive without prompting.
+  The flag stays set. The drive window and Diagnostics show a warning.
+  **Writing can cause data loss** if the file system is inconsistent.
+  Back up important files and check the drive in Windows. MNtfs does not
+  perform a full consistency scan or repair.
+- If the dirty flag appears alongside any other warning, MNtfs blocks writes
+  and leaves the journal and hibernation image alone. Incomplete checks and
+  explicit read-only requests also block writes.
+- For **Windows Fast Startup / hibernation** alone, a writable mount resets
+  the open NTFS journal without replaying it and removes any detected
+  hibernation image. This loses the saved session. After writing from the Mac,
+  connect the drive to Windows only after Windows has started. Turning off
+  Fast Startup avoids the issue.
+- Runs in the menu bar, starts at login and automatically mounts NTFS drives
+  without reopening the app or replugging.
 - Verify extension enablement through FSKit, including the installed app copy.
   The manager window has a normal application menu and Dock icon while open.
 - Mount/remount through Disk Arbitration with media-attachment identity checks
@@ -57,12 +59,52 @@ The signed, notarized `MNtfs-<version>.dmg` runs on any Apple Silicon Mac
 2. When prompted, allow it to install NTFS name support (one admin password).
 3. Enable **FastNTFSFSModule** in *System Settings → General → Login Items &
    Extensions → File System Extensions*.
-4. Plug in an NTFS drive — clean volumes and Windows Fast Startup / hibernated
-   volumes mount read/write automatically (the app notes what it reset); dirty
-   or unverifiable volumes stay read-only with guidance in the app.
+4. Plug in an NTFS drive. The mount policy above applies immediately, including
+   automatic writing when only the dirty flag is set.
 
 *Erase* also needs *Privacy & Security → Full Disk Access* for MNtfs, because
 macOS gates raw disk access behind it.
+
+### Extension enabled, but the drive is not mounted
+
+The extension setting applies to the app. A drive needs to be mounted before
+MNtfs can show its access mode. Select **Mount** to check. If Windows is
+hibernating on that drive, resume Windows and shut it down fully first.
+
+If **Mount** fails with **49244**, macOS may have rejected the volume during
+the file system check. The code alone cannot identify the underlying problem.
+With the drive still unmounted, select **Verify**. MNtfs checks the NTFS
+dirty flag, hibernation state and journal without making changes. This is a
+limited check. A clean result does not rule out other file system errors.
+
+In versions 0.1.4 and 0.1.5, **Verify** can report **Invalid request (-69886)**
+before the check starts. With the extension enabled and the drive still
+**Not mounted**, run `/sbin/fsck_fskit -t mntfs -n /dev/diskXsY` in Terminal.
+Replace `/dev/diskXsY` with the current **Device** shown for that volume.
+It can change after reconnecting.
+
+If FSKit reports **Permission denied (code 13)** without any MNtfs findings,
+the volume state is still unknown. An administrator can retry the same
+read-only check in Terminal with `sudo /sbin/fsck_fskit -t mntfs -n /dev/diskXsY`.
+The **Copy Command** button fills in the selected device when available.
+Confirm the device still matches the unmounted volume before running the
+command. Enter the password only in Terminal. If access is still denied,
+keep the output along with **Diagnostics → Copy Report**.
+
+Versions 0.1.4 and 0.1.5 can report **the volume dirty flag is set** followed
+by **Resource busy (code 16)** when the NTFS check blocks a mount. New builds
+allow writing when the dirty flag is the only finding. The flag alone cannot
+identify the cause. To check the volume and resolve the warning, follow these steps.
+
+1. Connect the drive to Windows. Back up important files to another device.
+   If the drive cannot be read or Windows asks to format it, stop and recover
+   the data before attempting repairs.
+2. Close files on the drive. In an administrator Command Prompt, use
+   `chkdsk X:` with the correct drive letter to check the volume. After
+   backup, if repair is indicated or the flag persists, use `chkdsk X: /f`.
+3. Wait for the check to finish and run `fsutil dirty query X:`. If it reports
+   **is not dirty**, safely eject the drive and reconnect it to the Mac.
+   Do not use **Erase** or force writes to resolve this error.
 
 ## Build from source
 

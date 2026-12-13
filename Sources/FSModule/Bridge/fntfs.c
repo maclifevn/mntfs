@@ -84,6 +84,7 @@ typedef struct {
     uint32_t        sector;    /* alignment unit      */
     int64_t         pos;       /* for seek/read/write */
     bool            readonly;
+    bool            read_failed; /* even a recovered read can invalidate inspection */
     int             terminal_error; /* first failed device/writeback errno */
     small_io_cache *read_cache; /* optional, protected by the volume lock */
 } fntfs_dev_ctx;
@@ -137,6 +138,7 @@ static int64_t device_read(fntfs_dev_ctx *c, void *buf, int64_t count,
         }
     }
     int64_t r = c->pread_cb(c->swift_ctx, buf, count, offset);
+    if (r != count) c->read_failed = true;
     if (r > count) r = -EIO;
     if (r == -EIO || r == -ENXIO || r == -ENODEV || (r >= 0 && r != count))
         device_fail(c, r < 0 ? (int)-r : EIO);
@@ -727,7 +729,7 @@ static bool boot_sector_is_ntfs(void *ctx, fntfs_pread_cb pread_cb,
 static fntfs_vol *mount_impl(void *ctx, fntfs_pread_cb pread_cb,
                              fntfs_pwrite_cb pwrite_cb, fntfs_flush_cb flush_cb,
                              uint64_t dev_size, uint32_t sector_size,
-                             bool readonly, bool inspect_ro, uint32_t discard,
+                             bool readonly, bool inspect_ro, uint32_t policy,
                              uint32_t *discarded_out, char *name_out,
                              uint64_t *serial_out, int *err_out);
 
@@ -881,6 +883,15 @@ fntfs_vol *fntfs_mount(void *ctx, fntfs_pread_cb pread_cb,
                       serial_out, err_out);
 }
 
+fntfs_vol *fntfs_mount_dirty(void *ctx, fntfs_pread_cb pread_cb,
+                             fntfs_pwrite_cb pwrite_cb, fntfs_flush_cb flush_cb,
+                             uint64_t dev_size, uint32_t sector_size, int *err_out)
+{
+    return mount_impl(ctx, pread_cb, pwrite_cb, flush_cb, dev_size,
+                      sector_size, false, true, FNTFS_VSTATE_DIRTY,
+                      NULL, NULL, NULL, err_out);
+}
+
 fntfs_vol *fntfs_mount_discarding(void *ctx, fntfs_pread_cb pread_cb,
                                   fntfs_pwrite_cb pwrite_cb,
                                   fntfs_flush_cb flush_cb, uint64_t dev_size,
@@ -889,7 +900,7 @@ fntfs_vol *fntfs_mount_discarding(void *ctx, fntfs_pread_cb pread_cb,
                                   uint64_t *serial_out, int *err_out)
 {
     return mount_impl(ctx, pread_cb, pwrite_cb, flush_cb, dev_size,
-                      sector_size, false, true, discard, discarded_out,
+                      sector_size, false, true, discard & FNTFS_VSTATE_DISCARDABLE, discarded_out,
                       name_out, serial_out, err_out);
 }
 
@@ -900,7 +911,7 @@ fntfs_vol *fntfs_mount_discarding(void *ctx, fntfs_pread_cb pread_cb,
 static fntfs_vol *mount_impl(void *ctx, fntfs_pread_cb pread_cb,
                              fntfs_pwrite_cb pwrite_cb, fntfs_flush_cb flush_cb,
                              uint64_t dev_size, uint32_t sector_size,
-                             bool readonly, bool inspect_ro, uint32_t discard,
+                             bool readonly, bool inspect_ro, uint32_t policy,
                              uint32_t *discarded_out, char *name_out,
                              uint64_t *serial_out, int *err_out)
 {
@@ -917,9 +928,10 @@ static fntfs_vol *mount_impl(void *ctx, fntfs_pread_cb pread_cb,
     if (!readonly) {
         int rc = fntfs_check_state(ctx, pread_cb, dev_size, sector_size, &state);
         if (rc) { *err_out = -rc; return NULL; }
-        /* Discard only when the request covers EVERY unsafe bit, and only the
-           discardable kinds: a dirty or unverifiable volume stays untouched. */
-        discard &= FNTFS_VSTATE_DISCARDABLE;
+        /* Dirty-only and discard are disjoint. Never permit a dirty bit
+           found during the second inspection of a discard pass. */
+        const bool allow_dirty = policy == FNTFS_VSTATE_DIRTY;
+        const uint32_t discard = policy & FNTFS_VSTATE_DISCARDABLE;
         if (state && !(state & ~discard)) {
             const uint32_t before = state;
             int derr = discard_windows_state(ctx, pread_cb, pwrite_cb, flush_cb,
@@ -934,7 +946,7 @@ static fntfs_vol *mount_impl(void *ctx, fntfs_pread_cb pread_cb,
                clean: its writes may not be durable or complete. */
             if (derr) state |= FNTFS_VSTATE_UNKNOWN;
         }
-        if (state) readonly = true;
+        readonly = allow_dirty ? state != FNTFS_VSTATE_DIRTY : state != 0;
     }
 
     fntfs_vol *v = calloc(1, sizeof(*v));
@@ -995,7 +1007,8 @@ static fntfs_vol *mount_impl(void *ctx, fntfs_pread_cb pread_cb,
     if (requested_ro && inspect_ro)
         v->mount_state = FNTFS_VSTATE_RO_REQUESTED | inspect_state(v->vol);
 
-    if (!readonly) sweep_ghosts(v);
+    /* Avoid automatic metadata cleanup on a volume that still needs a check. */
+    if (!readonly && !state) sweep_ghosts(v);
     /* Prime the free-cluster count; this reads all of $Bitmap, so internal
        probe/check mounts (several per Disk Arbitration mount) skip it. */
     if (inspect_ro)
@@ -2185,6 +2198,7 @@ int fntfs_check_state(void *ctx, fntfs_pread_cb pread_cb, uint64_t dev_size,
                               true, false, 0, NULL, NULL, NULL, &err);
     if (!v) return -(err ? err : EIO);
     uint32_t state = inspect_state(v->vol);
+    if (v->devctx.read_failed) state |= FNTFS_VSTATE_UNKNOWN;
     int rc = fntfs_unmount(v);
     *state_out = state;
     return rc;

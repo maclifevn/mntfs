@@ -1,4 +1,4 @@
-/* Safety policy on disposable images: unsafe mounts must not change a byte. */
+/* Exercise the initial open and both automatic reopen paths on disposable images. */
 #include "../Sources/FSModule/Bridge/fntfs.h"
 #include "../vendor/ntfs-3g/config.h"
 #include <errno.h>
@@ -40,6 +40,8 @@ static void restore_image(const char *image, off_t size) {
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     const char *path = argv[1], *kind = argv[2];
+    const bool dirty = !strcmp(kind, "dirty") || !strncmp(kind, "dirty-", 6);
+    if (!strncmp(kind, "dirty-", 6)) kind += 6;
     fd = open(path, O_RDWR); CHECK(fd >= 0);
     struct stat st; CHECK(!fstat(fd, &st));
     int err = 0;
@@ -49,7 +51,8 @@ int main(int argc, char **argv) {
     CHECK(!fntfs_create(v, fntfs_root_inum(), "keep.txt", false, &a));
     CHECK(fntfs_write(v, a.inum, "preserve", 8, 0) == 8);
     const bool both = !strcmp(kind, "both");   /* Windows system drive */
-    if (!strcmp(kind, "hibernate") || both) {
+    const bool hibernate = !strcmp(kind, "hibernate") || both;
+    if (hibernate) {
         fntfs_attrs h;
         char header[4096] = "hibr";
         CHECK(!fntfs_create(v, fntfs_root_inum(), "hiberfil.sys", false, &h));
@@ -58,12 +61,13 @@ int main(int argc, char **argv) {
     CHECK(!fntfs_unmount(v));
 
     const bool v2 = !strcmp(kind, "v2journal") || both;
-    if (!strcmp(kind, "dirty") || !strcmp(kind, "journal") || v2) {
+    if (dirty || !strcmp(kind, "journal") || v2) {
         /* Deliberately prepare an unsafe fixture using libntfs-3g directly. */
-        ntfs_volume *nv = ntfs_mount(path, both ? NTFS_MNT_IGNORE_HIBERFILE : 0); CHECK(nv);
-        if (!strcmp(kind, "dirty")) {
+        ntfs_volume *nv = ntfs_mount(path, hibernate ? NTFS_MNT_IGNORE_HIBERFILE : 0); CHECK(nv);
+        if (dirty) {
             CHECK(!ntfs_volume_write_flags(nv, nv->flags | VOLUME_IS_DIRTY));
-        } else {
+        }
+        if (!strcmp(kind, "journal") || v2) {
             ntfs_inode *ni = ntfs_inode_open(nv, FILE_LogFile); CHECK(ni);
             ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0); CHECK(na);
             char page[4096]; memset(page, 0x42, sizeof(page));
@@ -117,6 +121,7 @@ int main(int argc, char **argv) {
         : !strcmp(kind, "journal") ? FNTFS_VSTATE_UNKNOWN
         : !strcmp(kind, "v2journal") ? FNTFS_VSTATE_LOG_DIRTY
         : both ? (FNTFS_VSTATE_HIBERNATED | FNTFS_VSTATE_LOG_DIRTY) : 0xffffffffu;
+    if (dirty) expected |= FNTFS_VSTATE_DIRTY;
     CHECK(state == expected);
     const bool discardable = !(state & ~FNTFS_VSTATE_DISCARDABLE);
 
@@ -171,7 +176,7 @@ int main(int argc, char **argv) {
         CHECK(!fntfs_unmount(v));
         restore_image(before, st.st_size);
     }
-    if (both) {
+    if (both && !dirty) {
         /* Writes fail after the journal reset was flushed: the image must
            survive, the volume stays read-only and reports what is gone. */
         flushes = 0; fail_writes_after_flushes = 1;
@@ -188,8 +193,7 @@ int main(int argc, char **argv) {
     }
     writes = 0;
 
-    /* Automatic mount policy: only Fast Startup journal / hibernation may be
-       discarded; dirty or unverifiable volumes stay read-only and untouched. */
+    /* Even if passed every flag, the discard path may only touch Windows state. */
     v = fntfs_mount_discarding(NULL, rd, wr, flush, st.st_size, 512,
                                state | FNTFS_VSTATE_DISCARDABLE, &discarded,
                                NULL, NULL, &err);
@@ -222,8 +226,35 @@ int main(int argc, char **argv) {
         CHECK(!fntfs_unmount(v));
         outcome = "Windows state discarded, mounted read-write";
     }
+    /* The separate dirty reopen must inspect again and never clear the bit.
+       A stale request must not reset a journal or touch a hibernation image. */
+    restore_image(before, st.st_size);
+    writes = 0;
+    v = fntfs_mount_dirty(NULL, rd, wr, flush, st.st_size, 512, &err);
+    CHECK(v && fntfs_mount_state(v) == expected);
+    if (expected == FNTFS_VSTATE_DIRTY) {
+        CHECK(!fntfs_is_readonly(v));
+        CHECK(!fntfs_create(v, fntfs_root_inum(), "new.txt", false, &a));
+        CHECK(fntfs_write(v, a.inum, "new data", 8, 0) == 8);
+        CHECK(!fntfs_sync(v) && !fntfs_unmount(v) && writes > 0);
+        CHECK(!fntfs_check_state(NULL, rd, st.st_size, 512, &state) && state == expected);
+        v = fntfs_mount(NULL, rd, NULL, NULL, st.st_size, 512, true, NULL, NULL, &err);
+        CHECK(v && !fntfs_lookup(v, fntfs_root_inum(), "keep.txt", &a));
+        CHECK(fntfs_read(v, a.inum, data, 8, 0) == 8 && !memcmp(data, "preserve", 8));
+        CHECK(!fntfs_lookup(v, fntfs_root_inum(), "new.txt", &a));
+        CHECK(fntfs_read(v, a.inum, data, 8, 0) == 8 && !memcmp(data, "new data", 8));
+        CHECK(!fntfs_unmount(v));
+        outcome = "dirty flag retained, old and new files read back";
+    } else {
+        CHECK(fntfs_is_readonly(v));
+        CHECK(fntfs_create(v, fntfs_root_inum(), "blocked", false, &a) == -EROFS);
+        CHECK(!fntfs_unmount(v) && writes == 0);
+        for (off_t off = 0; off < st.st_size; off += sizeof(block)) {
+            CHECK(pread(fd, block, sizeof(block), off) == sizeof(block));
+            CHECK(!memcmp(block, before + off, sizeof(block)));
+        }
+    }
     free(before); close(fd);
-    printf("Mount safety passed (%s): read-only fallback, no writes, entire image preserved; %s\n",
-           kind, outcome);
+    printf("Mount policy passed (%s): initial read-only image preserved, %s\n", argv[2], outcome);
     return 0;
 }

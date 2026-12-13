@@ -17,10 +17,28 @@ struct DiagnosticRegression {
         let requested = NTFSMountStatus(readOnly: true, safetyFlags: 16, io: NTFSIOStatistics())
         precondition(requested.isConsistent && requested.readOnlyExplanation.contains("requested"))
         precondition(!NTFSMountStatus(readOnly: false, safetyFlags: 16, io: NTFSIOStatistics()).isConsistent)
+        let dirtyRW = NTFSMountStatus(readOnly: false, safetyFlags: 1, io: NTFSIOStatistics())
+        precondition(dirtyRW.isConsistent && dirtyRW.writableWithDirtyFlag)
+        for flags: UInt32 in [3, 5, 7, 9, 17, 33] {
+            precondition(!NTFSMountStatus(readOnly: false, safetyFlags: flags, io: NTFSIOStatistics()).isConsistent)
+        }
+        precondition(!NTFSMountStatus(readOnly: false, safetyFlags: 1, io: NTFSIOStatistics(),
+                                      discardedWindowState: 4).isConsistent)
+        let dirtyReport = DiagnosticReport.make(appVersion: "regression", extensionPresent: true,
+            registered: true, signatureValid: true, extensionState: .enabled,
+            volumes: [DiagnosticVolume(index: 1, mounted: true, kernelReadOnly: false,
+                                       filesystem: "mntfs", module: dirtyRW)])
+        precondition(dirtyReport.volumes.first?.readOnly == false)
+        precondition(dirtyReport.checks.contains {
+            $0.name == "NTFS volume 1" && $0.status == .warning && $0.detail.contains("dirty flag")
+        })
         precondition(hibernated.readOnlyExplanation.contains("hibernation"))
         precondition(!hibernated.readOnlyExplanation.contains("preserves"))
-        let dirty = NTFSMountStatus(readOnly: true, safetyFlags: 1, io: NTFSIOStatistics())
-        precondition(dirty.readOnlyExplanation.contains("needing repair") && dirty.readOnlyExplanation.contains("chkdsk"))
+        for flags: UInt32 in [1, 1 | 16] {
+            let dirty = NTFSMountStatus(readOnly: true, safetyFlags: flags, io: NTFSIOStatistics())
+            let reason = dirty.readOnlyExplanation
+            precondition(reason.contains("dirty flag") && reason.contains("Back up") && reason.contains("chkdsk"))
+        }
         // A failed automatic pass: what is already gone is reported too.
         let partial = NTFSMountStatus(readOnly: true, safetyFlags: 2 | 8, io: NTFSIOStatistics(),
                                       discardedWindowState: 4)
@@ -42,24 +60,48 @@ struct DiagnosticRegression {
         precondition(failed.isConsistent && failed.readOnlyExplanation.contains("Writing stopped"))
         precondition(!NTFSMountStatus(readOnly: false, safetyFlags: 0, io: NTFSIOStatistics(), failureError: EIO).isConsistent)
 
-        let input = DiagnosticVolume(index: 1, mounted: true, readOnly: false,
+        let input = DiagnosticVolume(index: 1, mounted: true, kernelReadOnly: false,
             filesystem: "mntfs", module: hibernated)
-        precondition(input.readOnly)
+        precondition(input.readOnly == true)
         let report = DiagnosticReport.make(appVersion: "regression", extensionPresent: true,
             registered: true, signatureValid: true, volumes: [input])
         let decoded = try JSONDecoder().decode(DiagnosticReport.self, from: report.json)
-        precondition(decoded.volumes == [input] && decoded.schemaVersion == 1)
+        precondition(decoded.volumes == [input] && decoded.schemaVersion == 2)
+        precondition(decoded.volumes[0].module?.schemaVersion == 1)
         precondition(decoded.checks.contains { $0.name == "Extension activation" && $0.status == .ok })
         precondition(decoded.checks.contains { $0.name == "NTFS volume 1" && $0.status == .warning })
         let noMount = DiagnosticReport.make(appVersion: "regression", extensionPresent: true,
             registered: true, signatureValid: nil, extensionState: .enabled, volumes: [])
         precondition(noMount.checks.contains { $0.name == "Extension activation" && $0.status == .unknown })
         precondition(noMount.checks.contains { $0.name == "Extension enablement" && $0.status == .ok })
+        let offline = DiagnosticVolume(index: 1, mounted: false, kernelReadOnly: true,
+            filesystem: "mntfs", module: clean)
+        let failedMount = DiagnosticVolume(index: 2, mounted: false, kernelReadOnly: nil,
+            filesystem: "", module: nil, mountErrorCode: 49244)
+        let apple = DiagnosticVolume(index: 3, mounted: true, kernelReadOnly: true,
+            filesystem: "ntfs", module: nil, mountErrorCode: Int(EIO))
+        let unverified = DiagnosticVolume(index: 4, mounted: true, kernelReadOnly: false,
+            filesystem: "mntfs", module: nil)
+        precondition(offline.readOnly == nil && offline.module == nil && offline.filesystem == "unknown")
+        precondition(unverified.readOnly == nil && failedMount.readOnly == nil)
+        precondition(apple.readOnly == true && apple.mountErrorCode == nil)
+        let driveReport = DiagnosticReport.make(appVersion: "regression", extensionPresent: true,
+            registered: true, signatureValid: true, extensionState: .enabled,
+            volumes: [offline, failedMount, apple, unverified])
+        let driveRoundTrip = try JSONDecoder().decode(DiagnosticReport.self, from: driveReport.json)
+        precondition(driveRoundTrip.volumes == [offline, failedMount, apple, unverified])
+        precondition(driveReport.checks.contains { $0.name == "NTFS volume 1" && $0.status == .unknown && $0.detail.contains("Not mounted") })
+        precondition(driveReport.checks.contains {
+            $0.name == "NTFS volume 2" && $0.status == .error &&
+            $0.detail.contains("code 49244") && $0.detail.contains("Verify")
+        })
+        precondition(driveReport.checks.contains { $0.name == "NTFS volume 3" && $0.detail.contains("macOS read-only NTFS driver") })
+        precondition(driveReport.checks.contains { $0.name == "Extension activation" && $0.status == .unknown })
         let disabled = DiagnosticReport.make(appVersion: "regression", extensionPresent: true,
             registered: true, signatureValid: true, extensionState: .disabled, volumes: [input])
         precondition(disabled.checks.contains { $0.name == "Extension enablement" && $0.status == .warning })
         precondition(disabled.checks.contains { $0.name == "Extension activation" && $0.status == .ok })
-        let unknown = DiagnosticVolume(index: 2, mounted: true, readOnly: true,
+        let unknown = DiagnosticVolume(index: 2, mounted: true, kernelReadOnly: true,
             filesystem: "/Volumes/Private Drive", module: nil)
         let missing = DiagnosticReport.make(appVersion: "regression", extensionPresent: false,
             registered: nil, signatureValid: nil, volumes: [unknown])
