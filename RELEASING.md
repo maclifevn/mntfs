@@ -44,8 +44,10 @@ build/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_keys \
   --account com.fastntfs.FastNTFS -p
 ```
 
-The existing Developer ID certificate, FSKit Developer ID provisioning profile,
-and App Store Connect notarization credentials are still required.
+The existing Developer ID Application and Developer ID Installer certificates,
+FSKit Developer ID provisioning profile, and App Store Connect notarization
+credentials are still required. The Installer certificate signs the package in
+`NameSupport/`; `MNTFS_INSTALLER_ID` selects a different one.
 
 ## Build a release
 
@@ -57,13 +59,13 @@ and App Store Connect notarization credentials are still required.
    Alternatively set `MNTFS_NOTARY_PROFILE` to an existing `notarytool` Keychain
    profile for the same Apple team. Run the release script locally:
 
-   The existing release Mac has the `MNotch-notary` profile for team
-   `CF5PGH3KGK`; it was also used for MNtfs 0.1.2. Reuse it without exporting
-   credentials:
+   The existing release Mac has the `mntfs-notary` profile for team
+   `CF5PGH3KGK`. Reuse it without exporting credentials. (`MNotch-notary`, used
+   for some earlier releases, was rejected with HTTP 401 on 2026-12-30.)
 
 ```sh
-xcrun notarytool history --keychain-profile MNotch-notary
-MNTFS_NOTARY_PROFILE=MNotch-notary ./scripts/release.sh 0.1.3 release-notes/0.1.3.md
+xcrun notarytool history --keychain-profile mntfs-notary
+MNTFS_NOTARY_PROFILE=mntfs-notary ./scripts/release.sh 0.1.7 release-notes/0.1.7.md
 ```
 
 For a new release Mac configured through environment variables:
@@ -81,8 +83,9 @@ Set `MNTFS_DIST_DIR=dist/test` to keep test packages separate from previous
 release artifacts. The build is signed manually with Developer ID after
 compilation, so it does not need an Apple Development provisioning profile.
 
-The script builds and signs the app, FSKit extension, formatter, and all nested
-Sparkle helpers; notarizes and staples the app; creates the final stapled ZIP
+The script packages, notarizes and staples the NTFS name support installer;
+builds and signs the app, FSKit extension, formatter, and all nested Sparkle
+helpers; notarizes and staples the app; creates the final stapled ZIP
 and notarized DMG; then generates the signed feed and release notes. It does
 not upload anything. Output:
 

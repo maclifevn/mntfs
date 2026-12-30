@@ -114,14 +114,16 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     Sources/App/DiskMountService.swift tests/test_diagnostics.swift -o "$TASK_TMP/test_diagnostics"
 "$TASK_TMP/test_diagnostics"
 
+# Package under a restrictive umask: the installed bundle must stay readable.
+(umask 077; MNTFS_INSTALLER_ID= sh scripts/build-name-support-pkg.sh "$TASK_TMP/NTFSNameSupport.pkg")
 for suite in test_volume_access test_erase test_label_support; do
     xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
         -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
         Sources/Shared/NTFSStatus.swift Sources/App/ExtensionStatus.swift Sources/App/Diagnostics.swift \
         Sources/App/DiskMountService.swift Sources/App/SnapshotRefreshCoordinator.swift \
-        Sources/App/ContentView.swift Sources/App/UpdateSafety.swift \
+        Sources/App/ContentView.swift Sources/App/UpdateSafety.swift Sources/App/DeviceAccess.swift \
         "tests/$suite.swift" -o "$TASK_TMP/$suite"
-    "$TASK_TMP/$suite"
+    "$TASK_TMP/$suite" "$TASK_TMP/NTFSNameSupport.pkg" "$MKNTFS"
 done
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macos15.4 \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" \

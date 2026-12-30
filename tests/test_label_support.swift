@@ -1,92 +1,73 @@
-// Regressions for the name bundle installer. All copies stay in a disposable
-// directory; no authorization, ownership changes, or disk operations occur.
+// Regressions for the NTFS name support package. The package is only expanded
+// into a disposable directory: nothing is installed or authorized, and no disk
+// is touched. Usage: test_label_support NTFSNameSupport.pkg
 import Foundation
-import Darwin
 
 @main
 struct LabelSupportRegression {
     static func main() throws {
-        // Reproduce restrictive permissions on both the staged and installed
-        // bundle; Finder must still be able to read it after root takes ownership.
-        let previousMask = umask(0o077)
-        defer { umask(previousMask) }
+        let package = CommandLine.arguments[1]
         let fm = FileManager.default
         let scratch = fm.temporaryDirectory.appendingPathComponent("mntfs-label-test-\(UUID().uuidString)")
         try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: scratch) }
+        let expanded = scratch.appendingPathComponent("expanded")
+        _ = try run("/usr/sbin/pkgutil", ["--expand-full", package, expanded.path])
+        let component = expanded.appendingPathComponent("component.pkg")
 
-        // Include spaces, Unicode, and shell punctuation in both paths.
-        let source = scratch.appendingPathComponent("Người dùng's \"Mac\" $test/mntfs.fs")
-        try fm.createDirectory(at: source.appendingPathComponent("Contents/Resources"),
-                               withIntermediateDirectories: true)
-        try VolumeStore.labelBundleInfoPlist.write(
-            to: source.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
-        let destination = scratch.appendingPathComponent("Thư mục's \"Mac\" $test/Library/Filesystems/mntfs.fs")
-        let parent = destination.deletingLastPathComponent()
+        // The payload is the bundle the app looks for after Installer finishes.
+        let bundle = component.appendingPathComponent("Payload/mntfs.fs")
+        precondition(VolumeStore.labelSupportInstalled(at: bundle.path))
+        precondition(!VolumeStore.labelSupportInstalled(at: scratch.appendingPathComponent("absent.fs").path))
+        let plist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
+            options: [], format: nil) as! [String: Any]
+        let personalities = plist["FSPersonalities"] as! [String: [String: String]]
+        precondition(personalities["NTFS"]?["FSName"] == "Windows NT File System (NTFS)")
+        // Name only: claiming media types would compete with the FSKit module.
+        precondition(plist["FSMediaTypes"] == nil)
 
-        // This failed in 0.1.2: cp cannot create the missing Filesystems parent.
-        precondition(!fm.fileExists(atPath: parent.path))
-        let first = try copy(from: source, to: destination)
-        precondition(first.ok, first.text)
-        try verifyBundle(at: destination)
-        try verifyPermissions(at: destination)
-        try verifyMode(at: parent, expected: 0o755)
+        // Installer must put it exactly where Finder and Disk Utility look.
+        let info = try XMLDocument(contentsOf: component.appendingPathComponent("PackageInfo"))
+        let root = info.rootElement()!
+        func attribute(_ name: String) -> String? { root.attribute(forName: name)?.stringValue }
+        let location = attribute("install-location")!
+        precondition(location + "/mntfs.fs" == VolumeStore.labelBundlePath, location)
+        precondition(attribute("auth") == "root")
+        // Relocation would follow a stray copy of the bundle to another folder.
+        precondition(attribute("relocatable") == "false")
+        let relocated = try info.nodes(forXPath: "//relocate/bundle")
+        precondition(relocated.isEmpty)
+        // A version check would skip repairing a damaged bundle.
+        let versionChecked = try info.nodes(forXPath: "//bundle-version/bundle")
+        precondition(versionChecked.isEmpty)
 
-        // Reinstall also works when a previous bundle and the parent exist.
-        let stale = destination.appendingPathComponent("stale-file")
-        try Data("old".utf8).write(to: stale)
-        let second = try copy(from: source, to: destination)
-        precondition(second.ok, second.text)
-        precondition(!fm.fileExists(atPath: stale.path))
-        try verifyBundle(at: destination)
-        try verifyPermissions(at: destination)
-
-        // A blocked parent fails with the real filesystem error.
-        let blockedParent = scratch.appendingPathComponent("blocked-parent")
-        try Data("keep".utf8).write(to: blockedParent)
-        let blocked = try copy(from: source, to: blockedParent.appendingPathComponent("mntfs.fs"))
-        precondition(!blocked.ok && !blocked.text.isEmpty)
-        let preserved = try Data(contentsOf: blockedParent)
-        precondition(preserved == Data("keep".utf8))
-        try verifyBundle(at: source)
-        print("NTFS name support tests passed (AppleScript, missing parent, reinstall, quoted paths, umask 077, blocked parent)")
+        // Owned by root and readable by every user, whatever the build umask.
+        let bom = try run("/usr/bin/lsbom", ["-p", "fMUG", component.appendingPathComponent("Bom").path])
+        let entries = bom.split(separator: "\n")
+            .map { $0.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) } }
+            .filter { !$0[0].contains("/._") }
+        let modes = Dictionary(uniqueKeysWithValues: entries.map { ($0[0], $0.dropFirst().joined(separator: " ")) })
+        precondition(modes == [
+            ".": "drwxr-xr-x root wheel",
+            "./mntfs.fs": "drwxr-xr-x root wheel",
+            "./mntfs.fs/Contents": "drwxr-xr-x root wheel",
+            "./mntfs.fs/Contents/Info.plist": "-rw-r--r-- root wheel",
+            "./mntfs.fs/Contents/Resources": "drwxr-xr-x root wheel",
+        ], "\(modes)")
+        print("NTFS name support tests passed (package payload, location, no relocation, ownership, permissions)")
     }
 
-    static func copy(from source: URL, to destination: URL) throws -> VolumeStore.RunResult {
+    static func run(_ tool: String, _ arguments: [String]) throws -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        let script = "umask 077\n" + VolumeStore.labelSupportCopyScript(from: source.path, to: destination.path)
-        process.arguments = ["-e", VolumeStore.labelSupportAppleScript(script)]
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
         let output = Pipe()
         process.standardOutput = output
-        process.standardError = output
         try process.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return VolumeStore.RunResult(status: process.terminationStatus, out: data)
-    }
-
-    static func verifyBundle(at path: URL) throws {
-        let data = try Data(contentsOf: path.appendingPathComponent("Contents/Info.plist"))
-        let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
-            as! [String: Any]
-        precondition(plist["CFBundleName"] as? String == "mntfs")
-        let personalities = plist["FSPersonalities"] as! [String: [String: String]]
-        precondition(personalities["NTFS"]?["FSName"] == "Windows NT File System (NTFS)")
-        precondition(FileManager.default.fileExists(atPath: path.appendingPathComponent("Contents/Resources").path))
-    }
-
-    static func verifyPermissions(at path: URL) throws {
-        for directory in [path, path.appendingPathComponent("Contents"),
-                          path.appendingPathComponent("Contents/Resources")] {
-            try verifyMode(at: directory, expected: 0o755)
-        }
-        try verifyMode(at: path.appendingPathComponent("Contents/Info.plist"), expected: 0o644)
-    }
-
-    static func verifyMode(at path: URL, expected: Int) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
-        precondition(attributes[.posixPermissions] as? Int == expected,
-                     "Unexpected permissions for \(path.path)")
+        precondition(process.terminationStatus == 0, "\(tool) exited with \(process.terminationStatus)")
+        return String(decoding: data, as: UTF8.self)
     }
 }

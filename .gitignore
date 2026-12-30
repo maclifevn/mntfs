@@ -11,6 +11,8 @@ vendor/ntfs-3g/configure.log
 
 # Bundled formatter — reproduced by scripts/build-vendor.sh
 Sources/App/Resources/mkntfs
+# Name bundle installer — reproduced by scripts/build-name-support-pkg.sh
+Sources/App/Resources/NTFSNameSupport.pkg
 
 # Notarization secrets / artifacts
 *.p8

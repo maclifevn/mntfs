@@ -13,6 +13,8 @@ cd "$TASK_ROOT"
 mkdir -p Sources/App/Resources
 cp vendor/ntfs-3g/ntfsprogs/mkntfs Sources/App/Resources/mkntfs
 chmod +x Sources/App/Resources/mkntfs
+# Unsigned for development; release.sh replaces it with a notarized one.
+sh scripts/build-name-support-pkg.sh Sources/App/Resources/NTFSNameSupport.pkg
 
 echo "OK: libntfs-3g/.libs/libntfs-3g.a + ntfsprogs/{mkntfs,ntfsfix,...}"
 echo "OK: staged Sources/App/Resources/mkntfs for the app's Erase feature"

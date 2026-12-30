@@ -304,6 +304,7 @@ final class VolumeStore: ObservableObject {
     private var remountAttempts: [VolumeAttachmentIdentity: Date] = [:]
     private var remountInFlight: Set<String> = []
     private var diskOperations = 0
+    private var labelInstallWatch: Task<Void, Never>?
     private let diskMountService = DiskMountService()
     private var liveStatusInFlight = false
     private lazy var refreshCoordinator = SnapshotRefreshCoordinator<[VolumeItem]>(
@@ -460,37 +461,21 @@ final class VolumeStore: ObservableObject {
     // the classic filesystem-bundle registry. Dropping a tiny name-only bundle
     // (no FSMediaTypes, so it never competes for probing/mounting) at
     // /Library/Filesystems/mntfs.fs makes them show "Windows NT File System
-    // (NTFS)" instead of a bogus "ExFAT" / "Unknown (mntfs)". Requires one admin
-    // authorization; optional (everything works without it, just mislabeled).
+    // (NTFS)" instead of a bogus "ExFAT" / "Unknown (mntfs)". Optional: everything
+    // works without it, just mislabeled.
+    //
+    // The bundle ships as a signed package (NameSupport/, built by
+    // scripts/build-name-support-pkg.sh) and Apple's Installer places it. Do not
+    // go back to `osascript … with administrator privileges`: since macOS 27 that
+    // folder also needs the TCC "SysAdminFiles" approval, and macOS attributes the
+    // root shell to its background authtrampoline helper, which may not prompt. The
+    // copy then always fails with "Operation not permitted", whatever permissions
+    // MNtfs itself holds. Installer.app is allowed to ask.
 
     nonisolated static let labelBundlePath = "/Library/Filesystems/mntfs.fs"
 
-    nonisolated static let labelBundleInfoPlist = """
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-    \t<key>CFBundleDevelopmentRegion</key><string>English</string>
-    \t<key>CFBundleIdentifier</key><string>com.fastntfs.filesystems.mntfs</string>
-    \t<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    \t<key>CFBundleName</key><string>mntfs</string>
-    \t<key>CFBundlePackageType</key><string>fs  </string>
-    \t<key>CFBundleShortVersionString</key><string>1.0</string>
-    \t<key>CFBundleVersion</key><string>1.0</string>
-    \t<key>FSImplementation</key><array><string>UserFS</string></array>
-    \t<key>FSPersonalities</key>
-    \t<dict>
-    \t\t<key>NTFS</key>
-    \t\t<dict>
-    \t\t\t<key>FSName</key><string>Windows NT File System (NTFS)</string>
-    \t\t</dict>
-    \t</dict>
-    </dict>
-    </plist>
-    """
-
-    nonisolated static func labelSupportInstalled() -> Bool {
-        guard let d = FileManager.default.contents(atPath: labelBundlePath + "/Contents/Info.plist"),
+    nonisolated static func labelSupportInstalled(at path: String = labelBundlePath) -> Bool {
+        guard let d = FileManager.default.contents(atPath: path + "/Contents/Info.plist"),
               let pl = (try? PropertyListSerialization.propertyList(from: d, options: [], format: nil))
                 as? [String: Any] else { return false }
         return (pl["CFBundleName"] as? String) == "mntfs"
@@ -507,33 +492,58 @@ final class VolumeStore: ObservableObject {
         UserDefaults.standard.set(true, forKey: "labelSupportDeclined")
     }
 
+    /// Hand the bundled package to Apple's Installer, then wait for the result.
+    /// Opened by bundle identifier: another app may be the default for .pkg.
     func installLabelSupport() {
         guard !updatePreparationInProgress else { return }
-        diskOperations += 1
         offerLabelSupport = false
-        Task.detached(priority: .userInitiated) {
-            let result = Self.doInstallLabelSupport()
-            // Finder/Disk Utility cache a volume's display name from mount time,
-            // so already-mounted NTFS drives keep the old "ExFAT"/"Unknown" label
-            // until remounted. Remount them once so the new name shows immediately.
-            if result.ok {
-                await self.remountNTFSVolumes()
-            } else {
-                NSLog("MNtfs: NTFS name support installation failed (%d): %@",
-                      result.status, result.text)
+        let workspace = NSWorkspace.shared
+        guard let package = Bundle.main.url(forResource: "NTFSNameSupport", withExtension: "pkg"),
+              let installer = workspace.urlForApplication(withBundleIdentifier: "com.apple.installer") else {
+            actionMessage = Self.labelSupportFailure("The installer package is missing. Reinstall MNtfs and try again.")
+            return
+        }
+        labelInstallWatch?.cancel()
+        labelInstallWatch = Task { [weak self] in
+            do {
+                // The type selects the overload that waits and throws launch errors.
+                let _: NSRunningApplication = try await workspace.open(
+                    [package], withApplicationAt: installer, configuration: NSWorkspace.OpenConfiguration())
+            } catch {
+                self?.actionMessage = Self.labelSupportFailure(error.localizedDescription)
+                return
             }
-            await MainActor.run {
-                self.diskOperations -= 1
-                let detail = result.text.isEmpty
-                    ? "The installer exited with status \(result.status)."
-                    : result.text
-                self.actionMessage = result.ok
-                    ? "Done — NTFS drives now show as “Windows NT File System (NTFS)” in Finder and Disk Utility."
-                    : "Could not install NTFS name support.\n\n\(detail)\n\n"
-                    + "This optional component only changes the name shown in Finder and Disk Utility."
-                self.refresh()
+            // Installer shows its own errors and can be cancelled, so only success
+            // is reported here. Stop waiting after ten minutes.
+            for _ in 0..<300 {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                if Self.labelSupportInstalled() {
+                    await self?.finishLabelSupportInstall()
+                    return
+                }
             }
         }
+    }
+
+    nonisolated private static func labelSupportFailure(_ detail: String) -> String {
+        "Could not install NTFS name support.\n\n\(detail)\n\n"
+            + "This optional component only changes the name shown in Finder and Disk Utility."
+    }
+
+    /// Finder/Disk Utility cache a volume's display name from mount time, so
+    /// already-mounted NTFS drives keep the old "ExFAT"/"Unknown" label until
+    /// remounted. Remount them once so the new name shows immediately.
+    private func finishLabelSupportInstall() async {
+        // An app update needs every volume left alone; the name then appears the
+        // next time each drive is mounted.
+        if !updatePreparationInProgress {
+            diskOperations += 1
+            await remountNTFSVolumes()
+            diskOperations -= 1
+        }
+        actionMessage = "Done — NTFS drives now show as “Windows NT File System (NTFS)” in Finder and Disk Utility."
+        refresh()
     }
 
     /// Thread-safe snapshot of the mount table. Never use `getmntinfo` here:
@@ -569,66 +579,6 @@ final class VolumeStore: ObservableObject {
             catch { NSLog("MNtfs: name refresh remount failed: %@", error.localizedDescription) }
             busyDevices.remove(device)
         }
-    }
-
-    /// Keep the filesystem copy separate from authorization and ownership so
-    /// the install can be checked against disposable directories without root.
-    nonisolated static func labelSupportCopyScript(from source: String, to destination: String) -> String {
-        func quoted(_ path: String) -> String {
-            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let parent = (destination as NSString).deletingLastPathComponent
-        // /Library/Filesystems is optional and can be absent on a fresh Mac.
-        return "/bin/mkdir -p -m 0755 \(quoted(parent))"
-            + " && /bin/rm -rf \(quoted(destination))"
-            + " && /bin/cp -R \(quoted(source)) \(quoted(destination))"
-            + " && /bin/chmod -R u=rwX,go=rX \(quoted(destination))"
-    }
-
-    nonisolated static func labelSupportAppleScript(_ shellScript: String) -> String {
-        let escaped = shellScript.replacingOccurrences(of: "\\", with: "\\\\")
-                                 .replacingOccurrences(of: "\"", with: "\\\"")
-        return "do shell script \"\(escaped)\""
-    }
-
-    nonisolated private static func doInstallLabelSupport() -> RunResult {
-        let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("mntfs-label-\(UUID().uuidString)")
-        let tmp = staging.appendingPathComponent("mntfs.fs").path
-        defer { try? fm.removeItem(at: staging) }
-        do {
-            try fm.createDirectory(at: staging, withIntermediateDirectories: false,
-                                   attributes: [.posixPermissions: 0o700])
-            try fm.createDirectory(atPath: tmp + "/Contents/Resources",
-                                   withIntermediateDirectories: true)
-            try labelBundleInfoPlist.write(toFile: tmp + "/Contents/Info.plist",
-                                           atomically: true, encoding: .utf8)
-        } catch {
-            return RunResult(status: -1, out: Data(
-                "Could not prepare NTFS name support: \(error.localizedDescription)".utf8))
-        }
-        let script = labelSupportCopyScript(from: tmp, to: labelBundlePath)
-                   + " && /usr/sbin/chown -R root:wheel '\(labelBundlePath)'"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", labelSupportAppleScript(script) + " with administrator privileges"]
-        let output = Pipe()
-        p.standardOutput = output
-        p.standardError = output
-        do { try p.run() } catch {
-            return RunResult(status: -1, out: Data(
-                "Could not start the installer: \(error.localizedDescription)".utf8))
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else {
-            return RunResult(status: p.terminationStatus, out: data)
-        }
-        guard labelSupportInstalled() else {
-            return RunResult(status: -1, out: Data(
-                "The installed NTFS name bundle is missing, unreadable, or invalid.".utf8))
-        }
-        return RunResult(status: 0, out: data)
     }
 
     private func apply(_ all: [VolumeItem]) {
@@ -956,10 +906,6 @@ final class VolumeStore: ObservableObject {
         }
     }
 
-    nonisolated private static func shQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
     nonisolated private static func performErase(device: String, name: String,
                                                  expectedSize: Int64,
                                                  expectedContent: String,
@@ -983,89 +929,92 @@ final class VolumeStore: ObservableObject {
         // be sure mkntfs can take the raw partition.
         let um = run(["unmount", "force", device])
 
-        // Revalidate the target before touching it: it must still exist, be
-        // the same partition the user selected (same partition type and size —
-        // device numbers get reshuffled when drives are re/unplugged), and be
-        // unmounted now. Formatting a moved or still-mounted volume would
-        // destroy the wrong data.
-        let info = run(["info", "-plist", device])
-        guard info.ok,
-              let plist = try? PropertyListSerialization.propertyList(
-                  from: info.out, format: nil),
-              let d = plist as? [String: Any] else {
+        // Never ask for a password for a drive that already fails the checks.
+        func problem() -> String? {
+            eraseTargetProblem(device: device, info: run(["info", "-plist", device]), identity: identity,
+                               expectedSize: expectedSize, expectedContent: expectedContent,
+                               unmountDetail: um.text)
+        }
+        if let problem = problem() { return problem }
+
+        // Sanitize the label; mkntfs -Q quick-formats, -F forces past warnings.
+        let label = String(name.prefix(32)).filter { $0 != "\"" && $0 != "'" && $0 != "\\" }
+        let descriptor: Int32
+        do {
+            descriptor = try DeviceAccess.open(
+                device, writable: true, prompt: "MNtfs needs an administrator to erase \(device) and format it as NTFS.")
+        } catch {
+            _ = run(["mount", device])
+            switch error as? DeviceAccess.Failure {
+            case .cancelled: return "Erase cancelled."
+            case .privacyDenied: return fdaMessage
+            case .failed(let detail): return "Erase failed:\n\(detail)"
+            case nil: return "Erase failed:\n\(error.localizedDescription)"
+            }
+        }
+        // The password dialog can sit open for minutes, during which drives can
+        // be un/replugged and device numbers reshuffled. Check again now that the
+        // drive is held open: the descriptor cannot move to another drive, so what
+        // passes here is what gets formatted.
+        let result: String
+        if let problem = problem() {
+            result = problem + "\nNothing was formatted."
+        } else if !DeviceAccess.descriptor(descriptor, isStillAt: device) {
+            result = "Erase aborted: \(device) changed while waiting for authorization — nothing was formatted. Plug the drive back in and try again."
+        } else {
+            let format = formatNTFS(mkntfs: mkntfs, descriptor: descriptor, label: label)
+            result = format.ok ? "Reformatted \(device) as NTFS “\(label)”." : "Erase failed:\n\(format.text)"
+        }
+        close(descriptor)
+        // Remount so the freshly-formatted volume reappears.
+        _ = run(["mount", device])
+        return result
+    }
+
+    /// The target must still exist, be the same partition the user selected (same
+    /// partition type and size — device numbers get reshuffled when drives are
+    /// re/unplugged), and be unmounted. Formatting a moved or still-mounted volume
+    /// would destroy the wrong data. Returns nil when it is safe to continue.
+    nonisolated static func eraseTargetProblem(device: String, info: RunResult, identity: [String: String],
+                                               expectedSize: Int64, expectedContent: String,
+                                               unmountDetail: String) -> String? {
+        guard let d = plist(info) else {
             return "Erase aborted: \(device) is no longer readable (unplugged?)."
         }
         if let mp = d["MountPoint"] as? String, !mp.isEmpty {
             return "Erase aborted: \(device) could not be unmounted"
-                + (um.text.isEmpty ? "." : ":\n\(um.text)")
+                + (unmountDetail.isEmpty ? "." : ":\n\(unmountDetail)")
         }
-        let contentNow = d["Content"] as? String ?? ""
         guard matchesEraseIdentity(d, expected: identity) else {
             return "Erase aborted: \(device) is not the drive that was selected (UUID changed)."
         }
-        guard expectedContent.isEmpty || contentNow == expectedContent else {
+        guard expectedContent.isEmpty || d["Content"] as? String == expectedContent else {
             return "Erase aborted: \(device) is not the partition that was selected (type changed)."
         }
-        let sizeNow = (d["TotalSize"] as? NSNumber)?.int64Value
-            ?? (d["Size"] as? NSNumber)?.int64Value ?? -1
-        guard sizeNow == expectedSize else {
+        let size = (d["TotalSize"] as? NSNumber)?.int64Value ?? (d["Size"] as? NSNumber)?.int64Value ?? -1
+        guard size == expectedSize else {
             return "Erase aborted: \(device) is not the partition that was selected (size changed)."
         }
         guard (d["Ejectable"] as? Bool) ?? false else {
             return "Erase aborted: \(device) is not a removable drive."
         }
+        return nil
+    }
 
-        // Sanitize the label; mkntfs -Q quick-formats, -F forces past warnings.
-        let label = String(name.prefix(32)).filter { $0 != "\"" && $0 != "'" && $0 != "\\" }
-
-        // The admin-password dialog below can sit open for minutes, during
-        // which drives can be un/replugged and device numbers reshuffled. So
-        // the identity check must ALSO run inside the privileged shell,
-        // immediately before mkntfs writes — the pre-check above only gives
-        // early, friendly errors.
-        let q = shQuote(device)
-        var recheck = "test \"$(diskutil info -plist \(q) | plutil -extract TotalSize raw -)\" = \(shQuote(String(expectedSize)))"
-        recheck += " && test -z \"$(diskutil info -plist \(q) | plutil -extract MountPoint raw - 2>/dev/null)\""
-        if !expectedContent.isEmpty {
-            recheck += " && test \"$(diskutil info -plist \(q) | plutil -extract Content raw -)\" = \(shQuote(expectedContent))"
-        }
-        for key in identity.keys.sorted() {
-            recheck += " && test \"$(diskutil info -plist \(q) | plutil -extract \(key) raw -)\" = \(shQuote(identity[key]!))"
-        }
-        let shell = "{ \(recheck) ; } || { echo MNTFS_TARGET_CHANGED; exit 90; }; "
-            + "\(shQuote(mkntfs)) -Q -F -L \(shQuote(label)) \(q)"
-        let esc = shell.replacingOccurrences(of: "\\", with: "\\\\")
-                       .replacingOccurrences(of: "\"", with: "\\\"")
-        let appleScript = "do shell script \"\(esc)\" with administrator privileges"
-
+    /// mkntfs runs as the user and reaches the drive only through the descriptor
+    /// it inherits as standard input, never through a path it opens itself.
+    nonisolated static func formatNTFS(mkntfs: String, descriptor: Int32, label: String) -> RunResult {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", appleScript]
+        p.executableURL = URL(fileURLWithPath: mkntfs)
+        p.arguments = ["-Q", "-F", "-L", label, "/dev/fd/0"]
+        p.standardInput = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         let out = Pipe(); p.standardOutput = out; p.standardError = out
-        do { try p.run() } catch { return "Erase failed: \(error.localizedDescription)" }
+        do { try p.run() } catch {
+            return RunResult(status: -1, out: Data(error.localizedDescription.utf8))
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        let outText = (String(data: data, encoding: .utf8) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // Remount so the freshly-formatted volume reappears.
-        _ = run(["mount", device])
-
-        if p.terminationStatus == 0 {
-            return "Reformatted \(device) as NTFS “\(label)”."
-        }
-        if outText.contains("MNTFS_TARGET_CHANGED") {
-            return "Erase aborted: \(device) changed while waiting for authorization — nothing was formatted. Plug the drive back in and try again."
-        }
-        if outText.contains("-128") || outText.localizedCaseInsensitiveContains("cancel") {
-            return "Erase cancelled."
-        }
-        // macOS gates raw access to external drives behind Full Disk Access
-        // (TCC, attributed to this app) — even for root. Guide the user there.
-        if outText.localizedCaseInsensitiveContains("not permitted") {
-            return Self.fdaMessage
-        }
-        return "Erase failed:\n\(outText)"
+        return RunResult(status: p.terminationStatus, out: data)
     }
 
     nonisolated static func eraseIdentity(volumeUUID: String?,
@@ -1083,9 +1032,10 @@ final class VolumeStore: ObservableObject {
         }
     }
 
-    /// Marker + user guidance shown when Erase is blocked by missing
-    /// Full Disk Access. The alert adds an "Open Settings" button for it.
-    nonisolated static let fdaMessage = "MNtfs needs Full Disk Access to reformat external drives.\n\nOpen System Settings → Privacy & Security → Full Disk Access, add MNtfs and turn it ON, then quit and reopen MNtfs and try again."
+    /// Marker + user guidance shown when macOS refuses raw access to the drive.
+    /// Full Disk Access also covers an earlier "Don't Allow" for removable
+    /// volumes. The alert adds an "Open Settings" button for it.
+    nonisolated static let fdaMessage = "macOS did not allow MNtfs to access this drive, so nothing was erased.\n\nOpen System Settings → Privacy & Security → Full Disk Access, add MNtfs and turn it ON, then quit and reopen MNtfs and try again."
 
     func openFullDiskAccessSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
@@ -1694,8 +1644,10 @@ struct ContentView: View {
         } message: {
             Text("Finder and Disk Utility mislabel NTFS drives as “ExFAT”. "
                + "MNtfs can install a small system component so they show "
-               + "“Windows NT File System (NTFS)” correctly. This needs your "
-               + "administrator password once. Reading and writing work either way.")
+               + "“Windows NT File System (NTFS)” correctly. The macOS Installer will "
+               + "open and ask for your administrator password. If macOS asks whether "
+               + "Installer may make this change, choose Allow. Reading and writing "
+               + "work either way.")
         }
         .sheet(item: Binding(get: { store.eraseTarget },
                              set: { store.eraseTarget = $0 })) { target in

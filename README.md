@@ -39,7 +39,8 @@ Runs at Full Security on Apple Silicon (developed on macOS 26 / M5).
 - Coalesce drive-list refreshes, discard stale snapshots and preserve the last
   known list on scan failure. Sample disks appear only in the developer preview.
 - Shows drives correctly as *Windows NT File System (NTFS)* in Finder and Disk
-  Utility (installs a small name bundle in `/Library/Filesystems`, on request).
+  Utility (on request, macOS Installer adds a small name bundle to
+  `/Library/Filesystems`; delete `mntfs.fs` there in Finder to remove it).
 - Reformat a removable NTFS drive from the app (Erase).
 - Check for signed updates from the menu bar; automatic checks run daily.
   Installing an update requires ejecting drives using the MNtfs extension.
@@ -56,14 +57,17 @@ The signed, notarized `MNtfs-<version>.dmg` runs on any Apple Silicon Mac
 (macOS 15.4+) — no developer account needed.
 
 1. Open the DMG, drag **MNtfs** to *Applications*, and launch it.
-2. When prompted, allow it to install NTFS name support (one admin password).
+2. When prompted, choose **Install** to add NTFS name support. macOS Installer
+   opens and asks for an admin password. If macOS then asks whether Installer
+   may make the change, choose **Allow**.
 3. Enable **FastNTFSFSModule** in *System Settings → General → Login Items &
    Extensions → File System Extensions*.
 4. Plug in an NTFS drive. The mount policy above applies immediately, including
    automatic writing when only the dirty flag is set.
 
-*Erase* also needs *Privacy & Security → Full Disk Access* for MNtfs, because
-macOS gates raw disk access behind it.
+*Erase* asks for an admin password. If macOS also asks whether MNtfs may access
+the removable drive, choose **Allow**. If MNtfs reports that access was not
+allowed, turn it on in *Privacy & Security → Full Disk Access* and reopen it.
 
 ### Extension enabled, but the drive is not mounted
 

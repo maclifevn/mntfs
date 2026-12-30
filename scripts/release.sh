@@ -5,6 +5,7 @@
 #
 # Requires (once):
 #   - A local "Developer ID Application" cert in the login keychain.
+#   - A local "Developer ID Installer" cert for the NTFS name support package.
 #   - signing/FSModule_DeveloperID.provisionprofile  (Developer ID + FSKit)
 #   - signing/{app,ext}.entitlements.plist
 #   - A notarytool Keychain profile or an App Store Connect API key.
@@ -13,6 +14,7 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$TASK_ROOT"
 
 DEVID="${MNTFS_DEVID:-Developer ID Application: Anh Tuan Vu Nguyen (CF5PGH3KGK)}"
+INSTALLER_ID="${MNTFS_INSTALLER_ID:-Developer ID Installer: Anh Tuan Vu Nguyen (CF5PGH3KGK)}"
 # App Store Connect API credentials — supply via the environment, never commit:
 #   ASC_KEY      path to your AuthKey_XXXXXX.p8
 #   ASC_KEY_ID   the key's ID
@@ -39,7 +41,17 @@ OUTPUT="${MNTFS_DIST_DIR:-dist}"
 APP="build/Release/MNtfs.app"
 APPEX="$APP/Contents/Extensions/FastNTFSFSModule.appex"
 
-echo "==> 1/7  Build (Release)"
+echo "==> 1/7  Package NTFS name support, then build (Release)"
+# Gatekeeper checks this package on its own when the app hands it to Installer,
+# so it needs its own ticket, stapled before the app copies it as a resource.
+NAME_PKG="$TASK_ROOT/Sources/App/Resources/NTFSNameSupport.pkg"
+MNTFS_INSTALLER_ID="$INSTALLER_ID" sh scripts/build-name-support-pkg.sh "$NAME_PKG"
+notarize "$NAME_PKG"
+xcrun stapler staple "$NAME_PKG"
+spctl -a -vvv --type install "$NAME_PKG"
+# macOS refuses changes inside an app that was already notarized, so an earlier
+# release left here would fail the build halfway. Its archive stays in dist/.
+rm -rf "$TASK_ROOT/$APP"
 xcodebuild -project "$TASK_ROOT/FastNTFS.xcodeproj" -scheme FastNTFS -configuration Release \
     -destination 'generic/platform=macOS' \
     -clonedSourcePackagesDirPath "$TASK_ROOT/build/SourcePackages" \
@@ -77,6 +89,7 @@ for helper in \
 done
 codesign --force --options runtime --timestamp --sign "$DEVID" \
     "$APP/Contents/Resources/mkntfs"
+cmp "$NAME_PKG" "$APP/Contents/Resources/NTFSNameSupport.pkg"
 cp signing/FSModule_DeveloperID.provisionprofile "$APPEX/Contents/embedded.provisionprofile"
 codesign --force --options runtime --timestamp \
     --entitlements signing/ext.entitlements.plist --sign "$DEVID" "$APPEX"

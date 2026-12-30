@@ -19,6 +19,7 @@
 		AA0000000000000000000215 /* BlockDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000115 /* BlockDevice.swift */; };
 		AA0000000000000000000216 /* fntfs.c in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000116 /* fntfs.c */; };
 		AA0000000000000000000217 /* mkntfs in Resources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011B /* mkntfs */; };
+		AA0000000000000000000219 /* NTFSNameSupport.pkg in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000122 /* NTFSNameSupport.pkg */; };
 		AA0000000000000000000218 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011C /* Assets.xcassets */; };
 		AA0000000000000000000221 /* FastNTFSFSModule.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000022 /* FastNTFSFSModule.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AA0000000000000000000222 /* Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011D /* Diagnostics.swift */; };
@@ -27,6 +28,7 @@
 		AA0000000000000000000225 /* ExtensionStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011F /* ExtensionStatus.swift */; };
 		AA0000000000000000000226 /* DiskMountService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000120 /* DiskMountService.swift */; };
 		AA0000000000000000000227 /* SnapshotRefreshCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000121 /* SnapshotRefreshCoordinator.swift */; };
+		AA0000000000000000000240 /* DeviceAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000140 /* DeviceAccess.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -73,12 +75,14 @@
 		AA0000000000000000000119 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA000000000000000000011A /* FSModule.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FSModule.entitlements; sourceTree = "<group>"; };
 		AA000000000000000000011B /* mkntfs */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = Resources/mkntfs; sourceTree = "<group>"; };
+		AA0000000000000000000122 /* NTFSNameSupport.pkg */ = {isa = PBXFileReference; lastKnownFileType = file; path = Resources/NTFSNameSupport.pkg; sourceTree = "<group>"; };
 		AA000000000000000000011C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA000000000000000000011D /* Diagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics.swift; sourceTree = "<group>"; };
 		AA000000000000000000011E /* NTFSStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/NTFSStatus.swift; sourceTree = "<group>"; };
 		AA000000000000000000011F /* ExtensionStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionStatus.swift; sourceTree = "<group>"; };
 		AA0000000000000000000120 /* DiskMountService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiskMountService.swift; sourceTree = "<group>"; };
 		AA0000000000000000000121 /* SnapshotRefreshCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotRefreshCoordinator.swift; sourceTree = "<group>"; };
+		AA0000000000000000000140 /* DeviceAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAccess.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -130,8 +134,10 @@
 				AA000000000000000000011F /* ExtensionStatus.swift */,
 				AA0000000000000000000120 /* DiskMountService.swift */,
 				AA0000000000000000000121 /* SnapshotRefreshCoordinator.swift */,
+				AA0000000000000000000140 /* DeviceAccess.swift */,
 				AA0000000000000000000106 /* Info.plist */,
 				AA000000000000000000011B /* mkntfs */,
+				AA0000000000000000000122 /* NTFSNameSupport.pkg */,
 				AA000000000000000000011C /* Assets.xcassets */,
 			);
 			path = App;
@@ -259,6 +265,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000217 /* mkntfs in Resources */,
+				AA0000000000000000000219 /* NTFSNameSupport.pkg in Resources */,
 				AA0000000000000000000218 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -296,6 +303,7 @@
 				AA0000000000000000000225 /* ExtensionStatus.swift in Sources */,
 				AA0000000000000000000226 /* DiskMountService.swift in Sources */,
 				AA0000000000000000000227 /* SnapshotRefreshCoordinator.swift in Sources */,
+				AA0000000000000000000240 /* DeviceAccess.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -380,7 +388,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Sources/App/FastNTFS.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Sources/App/Info.plist;
@@ -392,7 +400,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.fastntfs.FastNTFS;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
@@ -405,7 +413,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Sources/App/FastNTFS.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Sources/App/Info.plist;
@@ -417,7 +425,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.fastntfs.FastNTFS;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
@@ -428,7 +436,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Sources/FSModule/FSModule.entitlements;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"HAVE_CONFIG_H=1",
@@ -440,7 +448,7 @@
 					"$(PROJECT_DIR)/vendor/ntfs-3g/include/ntfs-3g",
 				);
 				INFOPLIST_FILE = Sources/FSModule/Info.plist;
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				OTHER_LDFLAGS = (
 					"$(PROJECT_DIR)/vendor/ntfs-3g/libntfs-3g/.libs/libntfs-3g.a",
 					"-framework",
@@ -458,7 +466,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Sources/FSModule/FSModule.entitlements;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"HAVE_CONFIG_H=1",
@@ -470,7 +478,7 @@
 					"$(PROJECT_DIR)/vendor/ntfs-3g/include/ntfs-3g",
 				);
 				INFOPLIST_FILE = Sources/FSModule/Info.plist;
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				OTHER_LDFLAGS = (
 					"$(PROJECT_DIR)/vendor/ntfs-3g/libntfs-3g/.libs/libntfs-3g.a",
 					"-framework",

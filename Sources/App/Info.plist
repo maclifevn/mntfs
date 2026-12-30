@@ -3,6 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>LSUIElement</key><true/>
+    <!-- Shown when Erase opens the drive through authopen. -->
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>MNtfs needs access to the external drive you chose to erase and format as NTFS.</string>
     <key>SUFeedURL</key><string>https://maclifevn.github.io/mntfs/updates/appcast.xml</string>
     <key>SUPublicEDKey</key><string>xsv2BIOFxFfwm1B7oFUB4REzHn4MNSm0ON8vIRXX/rM=</string>
     <key>SUEnableAutomaticChecks</key><true/>
